@@ -131,7 +131,7 @@ function extractTelegramMedia(block) {
   return null;
 }
 function sourceTitle(username) {
-  return ({rian_ru:"РИА Новости",tass_agency:"ТАСС",ukrinform_news:"Укрінформ",TheTimesOfIsrael2022:"The Times of Israel",AJENews_Official:"Al Jazeera English",toporlive:"Топор Live"})[username] || username;
+  return ({rian_ru:"РИА Новости",tass_agency:"ТАСС",ukrinform_news:"Укрінформ",TheTimesOfIsrael2022:"The Times of Israel",AJENews_Official:"Al Jazeera English",toporlive:"Топор Live",france24_fr:"France 24",france24_en:"France 24 English"})[username] || username;
 }
 function parseTelegramPosts(username, html) {
   const matches = [...html.matchAll(/data-post="([^"\/]+)\/(\d+)"/g)];
@@ -188,36 +188,53 @@ function parseRiaRss(xml) {
   }
   return posts.sort((a, b) => a.message_id - b.message_id);
 }
-async function fetchSource(username) {
-  const response = await fetch("https://t.me/s/" + encodeURIComponent(username), {
-    headers: { "user-agent": "Mozilla/5.0 (compatible; RBNAgency/2.0)" },
-    signal: AbortSignal.timeout(20000)
-  });
-  if (!response.ok) throw new Error("Telegram HTTP " + response.status);
-  const html = await response.text();
-  const telegramPosts = parseTelegramPosts(username, html);
-  if (telegramPosts.length || username !== "rian_ru") return telegramPosts;
-  const rssResponse = await fetch("https://ria.ru/export/rss2/archive/index.xml", {
-    headers: { "user-agent": "Mozilla/5.0 (compatible; RBNAgency/2.0)" },
-    signal: AbortSignal.timeout(20000)
-  });
-  if (!rssResponse.ok) throw new Error("Telegram preview empty; RIA RSS HTTP " + rssResponse.status);
-  const rss = await rssResponse.text();
-  const fallback = parseRiaRss(rss);
-  log("source_rss_fallback", { source: username, items: fallback.length });
-  return fallback;
+async function fetchSource(username, afterId = 0) {
+  const gathered = new Map();
+  let before = null;
+  const maxPages = Number(afterId) > 0 ? 8 : 1;
+  for (let page = 0; page < maxPages; page++) {
+    const url = "https://t.me/s/" + encodeURIComponent(username) + (before ? "?before=" + encodeURIComponent(before) : "");
+    const response = await fetch(url, {
+      headers: { "user-agent": "Mozilla/5.0 (compatible; RBNAgency/2.0)" },
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!response.ok) throw new Error("Telegram HTTP " + response.status);
+    const html = await response.text();
+    const pagePosts = parseTelegramPosts(username, html);
+    if (!pagePosts.length) {
+      if (page === 0 && username === "rian_ru") {
+        const rssResponse = await fetch("https://ria.ru/export/rss2/archive/index.xml", {
+          headers: { "user-agent": "Mozilla/5.0 (compatible; RBNAgency/2.0)" },
+          signal: AbortSignal.timeout(15000)
+        });
+        if (!rssResponse.ok) throw new Error("Telegram preview empty; RIA RSS HTTP " + rssResponse.status);
+        const fallback = parseRiaRss(await rssResponse.text());
+        log("source_rss_fallback", { source: username, items: fallback.length });
+        return fallback;
+      }
+      break;
+    }
+    for (const post of pagePosts) gathered.set(post.message_id, post);
+    const oldest = Math.min(...pagePosts.map(post => post.message_id));
+    if (!(Number(afterId) > 0) || oldest <= Number(afterId) || !Number.isSafeInteger(oldest)) break;
+    if (before && oldest >= Number(before)) break;
+    before = oldest;
+  }
+  return [...gathered.values()].sort((a,b)=>a.message_id-b.message_id);
 }
 async function collectSources(config) {
   const sources=Array.isArray(config.sources)?config.sources:[];
-  const summary={checked:0,failed:[],inserted:0,baselined:0};
+  const summary={checked:0,failed:[],inserted:0,baselined:0,pages:0};
   for (const raw of sources) {
     const username=String(raw).replace(/^@/,"").trim();
     if (!/^[A-Za-z0-9_]{4,64}$/.test(username)) continue;
     summary.checked++;
     try {
-      const posts=await fetchSource(username);
-      if (!posts.length) continue;
       const state=await query("SELECT last_message_id FROM public.news_source_state WHERE source=$1",[username]);
+      const lastId=state.length?Number(state[0].last_message_id||0):0;
+      const posts=await fetchSource(username,lastId);
+      if (!posts.length) continue;
+      summary.pages+=Math.max(1,Math.ceil(posts.length/20));
       const newest=Math.max(...posts.map(p=>p.message_id));
       if (!state.length) {
         await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO NOTHING",[username,newest]);
@@ -225,7 +242,6 @@ async function collectSources(config) {
         log("source_baselined",{source:username,last_message_id:newest});
         continue;
       }
-      const lastId=Number(state[0].last_message_id||0);
       for (const post of posts.filter(p=>p.message_id>lastId)) {
         const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
           [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null]);
@@ -291,6 +307,7 @@ function analysisPrompt(posts) {
     "Отделяй факт публикации заявления от истинности заявления. Если источник сообщает слова чиновника, армии, ведомства или стороны конфликта, укажи, что это их заявление. Не используй «подтверждено», если другие независимые источники в переданном наборе не сообщают то же событие.",
     "Оценивай международную значимость: конфликты, дипломатия, политика, санкции, выборы, безопасность, экономика и крупные международные события. Бытовые, рекламные, спортивные и развлекательные посты обычно помечай is_news=false.",
     "Если два сообщения описывают одно событие, укажи duplicate_of у повторного и corroborating_sources у основного. Не считай перепечатку одного заявления независимым подтверждением.",
+    "Важные локальные события не отбрасывай только потому, что они произошли в одном городе или одной стране. Крупные промышленные пожары, аварии на стратегических/оборонных предприятиях, эвакуации, угрозы населению и значимые происшествия должны получать importance 6-9 в зависимости от масштаба. Мелкие бытовые происшествия обычно 1-3.",
     "importance 9-10 означает исключительное событие, требующее немедленного уведомления. Не злоупотребляй срочностью.",
     "Сообщения: "+JSON.stringify(posts),
   ].join("\n\n");
@@ -430,9 +447,10 @@ function formatDigest(posts) {
 }
 async function publishDigestIfDue(config,credentials) {
   const key="last_digest_at",last=await getRuntime(key),now=Date.now();
-  if (last&&now-new Date(last).getTime()<Number(config.digest_interval_hours||4)*3600000) return 0;
+  const intervalMinutes=Number(config.digest_interval_minutes || (Number(config.digest_interval_hours||4)*60));
+  if (last&&now-new Date(last).getTime()<intervalMinutes*60000) return 0;
   const posts=await query("SELECT id,source,source_title,text,url,media_url,posted_at,headline,summary,why_it_matters,certainty,corroborating_sources FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 8");
-  if (!posts.length) {if(!last) await setRuntime(key,new Date().toISOString());return 0;}
+  if (!posts.length) return 0;
   let sent=0;
   for (const post of posts) {
     await publishNewsCard(credentials.botToken,config.target_channel,post,false);
@@ -440,7 +458,7 @@ async function publishDigestIfDue(config,credentials) {
     sent++;
   }
   await setRuntime(key,new Date().toISOString());
-  log("digest_cards_published",{count:sent,withMedia:posts.filter(p=>p.media_url).length});
+  log("digest_cards_published",{count:sent,withMedia:posts.filter(p=>p.media_url).length,intervalMinutes});
   return sent;
 }
 async function acquireLock() {
@@ -529,7 +547,7 @@ async function diagnostic() {
   }
   log("diagnostic_complete",report);return report;
 }
-function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал дайджеста, часы</label><input id=\"digest_interval_hours\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.queued+' в дайджесте · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / 45';el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_hours','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_hours:Number(el('digest_interval_hours').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
+function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал новостных карточек, минуты</label><input id=\"digest_interval_minutes\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.queued+' в дайджесте · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / 45';el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_minutes','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_minutes:Number(el('digest_interval_minutes').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
 
 async function apiStatus(request) {
   if (!sessionValid(request)) return json({authenticated:false},401);
@@ -581,7 +599,7 @@ async function handle(request) {
   if (path==="/"||path==="/setup") return new Response(setupHtml(),{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store"}});
   if (path==="/health") {
     try {await query("SELECT 1 AS ok");const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
-      return json({ok:true,database:true,service:APP_NAME,version:"2.0.0",counts:Object.fromEntries(rows.map(r=>[r.status,Number(r.count)]))});}
+      return json({ok:true,database:true,service:APP_NAME,version:"2.1.0",counts:Object.fromEntries(rows.map(r=>[r.status,Number(r.count)]))});}
     catch(error){return json({ok:false,error:String(error.message||error).slice(0,180)},503);}
   }
   if (path==="/api/login"&&request.method==="POST") {
@@ -601,7 +619,7 @@ async function handle(request) {
     if (typeof body.target_channel==="string") cfg.target_channel=body.target_channel.trim();
     if (Array.isArray(body.sources)) cfg.sources=body.sources.map(v=>String(v).replace(/^@/,"").trim()).filter(Boolean).slice(0,40);
     if (typeof body.model==="string"&&body.model.trim()) cfg.model=body.model.trim();
-    for (const key of ["digest_interval_hours","min_importance","urgent_importance","poll_interval_minutes"]) if (body[key]!==undefined) cfg[key]=Number(body[key]);
+    for (const key of ["digest_interval_minutes","min_importance","urgent_importance","poll_interval_minutes"]) if (body[key]!==undefined) cfg[key]=Number(body[key]);
     cfg.model=cfg.model||DEFAULT_MODEL;
     await query("UPDATE public.news_app_config SET public_config=$1::jsonb,updated_at=now() WHERE id=true",[JSON.stringify(cfg)]);
     return json({ok:true,config:cfg});
