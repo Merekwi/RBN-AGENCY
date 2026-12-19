@@ -808,6 +808,18 @@ function storyOverlap(a,b) {
 function normalizedStoryUrl(value) {
   try{const url=new URL(String(value||""));url.hash="";url.search="";return url.toString().replace(/\/$/,"").toLowerCase();}catch{return "";}
 }
+function storyMetricTypes(value) {
+  const text=String(value||"").toLowerCase().replace(/ё/g,"е");
+  const types=new Set();
+  if(/задержан|задержал|арестован|арестовал|detain|arrest/.test(text)) types.add("detentions");
+  if(/участник|участвовал|принял.{0,12}участие|вышл.{0,18}человек|собрал.{0,18}человек|participants?|attendance|crowd of/.test(text)) types.add("attendance");
+  if(/погиб|убит|скончал|умер|killed|dead|fatalit/.test(text)) types.add("deaths");
+  if(/ранен|пострадал|травм|injur|wounded/.test(text)) types.add("injuries");
+  if(/выезд.{0,20}(?:скор|машин)|callouts?|dispatches/.test(text)) types.add("callouts");
+  if(/гол|забит|счет|сч[её]т|очк|победил|проиграл|goals?|score|points/.test(text)) types.add("sport_result");
+  if(/доход|заработ|прибыл|выручк|бюджет|евро|доллар|рубл|income|revenue|profit/.test(text)) types.add("financial");
+  return types;
+}
 function findDuplicateStory(post,candidates) {
   const postTime=new Date(post.posted_at||0).getTime();
   const title=String(post.headline||String(post.text||"").split(/\\r?\\n/)[0]||"").trim();
@@ -825,6 +837,9 @@ function findDuplicateStory(post,candidates) {
     const otherBody=String(candidate.summary||candidate.text||"").slice(0,2500);
     const otherCombined=otherTitle+" "+otherBody+" "+String(candidate.regions||"");
     const otherTokens=storyTokenSet(otherCombined),otherLocations=storyLocationSet(candidate.regions||otherCombined),otherOutcome=storyOutcome(otherCombined);
+    const metricTypes=storyMetricTypes(combined),otherMetricTypes=storyMetricTypes(otherCombined);
+    const metricTypesOverlap=[...metricTypes].some(type=>otherMetricTypes.has(type));
+    if(metricTypes.size&&otherMetricTypes.size&&!metricTypesOverlap) continue;
     const shared=storyOverlap(tokens,otherTokens);
     const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","belgorod_fpvd_car_fatality","nepal_israel_syria_peacekeepers_attack","netanyahu_eisenkot_telaviv_rally"];
     if(specialTags.some(tag=>shared.shared.includes(tag)))return {id:candidate.id,score:100,reason:"same_specific_event"};
