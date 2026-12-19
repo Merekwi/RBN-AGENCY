@@ -428,7 +428,7 @@ async function kyrunePoolChat(messages) {
   const response=await fetch(KYRUNE_PUBLIC_CHAT_URL,{
     method:"POST",
     headers:{"origin":"https://merekwi.github.io","content-type":"application/json","accept":"application/json"},
-    body:JSON.stringify({kind:"chat",payload:{model:"kyrune-mini-1.0-free",messages}}),
+    body:JSON.stringify({kind:"chat",payload:{model:"kyrune-mini-1.0-free",messages,temperature:0.15,max_tokens:6500,response_format:{type:"json_object"}}}),
     signal:AbortSignal.timeout(90000),
   });
   const raw=await response.text();
@@ -450,9 +450,17 @@ async function kyrunePoolChat(messages) {
 function extractJson(content) {
   const fence=String.fromCharCode(96).repeat(3);
   const text=String(content||"").replace(new RegExp("^"+fence+"(?:json)?","i"),"").replace(new RegExp(fence+"$"),"").trim();
-  const start=text.indexOf("{"),end=text.lastIndexOf("}");
-  if (start<0||end<=start) throw new Error("AI response did not contain JSON");
-  return JSON.parse(text.slice(start,end+1));
+  const objectStart=text.indexOf("{"),objectEnd=text.lastIndexOf("}");
+  if(objectStart>=0&&objectEnd>objectStart) {
+    const parsed=JSON.parse(text.slice(objectStart,objectEnd+1));
+    if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed)) return parsed;
+  }
+  const arrayStart=text.indexOf("["),arrayEnd=text.lastIndexOf("]");
+  if(arrayStart>=0&&arrayEnd>arrayStart) {
+    const parsed=JSON.parse(text.slice(arrayStart,arrayEnd+1));
+    if(Array.isArray(parsed)) return {items:parsed};
+  }
+  throw new Error("AI response did not contain a valid JSON object or items array");
 }
 async function getQuota(provider="openrouter") {
   const prefix=provider==="kyrune"?"kyrune_pool_daily_":"openrouter_daily_";
@@ -525,7 +533,23 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
   const content=provider==="kyrune"
     ? await kyrunePoolChat(messages)
     : await openRouterChat(apiKey,model,messages,9000);
-  const result=extractJson(content);
+  let result;
+  try {
+    result=extractJson(content);
+  } catch(parseError) {
+    if(provider!=="kyrune") throw parseError;
+    if(quota.used+1>=providerLimit) throw parseError;
+    log("kyrune_invalid_json_retry",{error:String(parseError.message||parseError).slice(0,140),responsePreview:String(content||"").slice(0,180)});
+    await setQuota(quota.key,quota.used+2);
+    const retryMessages=[
+      ...messages,
+      {role:"assistant",content:String(content||"").slice(0,1800)},
+      {role:"user",content:"Предыдущий ответ не является корректным JSON. Исправь его и верни только один валидный JSON-объект вида {\"items\":[...]}. Сохрани те же id, не добавляй пояснений, Markdown и текст до или после JSON."}
+    ];
+    const retryContent=await kyrunePoolChat(retryMessages);
+    result=extractJson(retryContent);
+    log("kyrune_json_retry_succeeded",{responseLength:String(retryContent||"").length});
+  }
   if (!Array.isArray(result.items)) throw new Error("AI response has no items array");
   let analyzed=0;
   const byId=new Map(result.items.map(item=>[Number(item.id),item]));
@@ -557,8 +581,9 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
     }
     analyzed++;
   }
-  log("ai_batch_processed",{analyzed,quota:quota.used+1,provider,model});
-  return {analyzed,quota:quota.used+1,provider,model};
+  const usedNow=provider==="kyrune"?Number((await getQuota("kyrune")).used):quota.used+1;
+  log("ai_batch_processed",{analyzed,quota:usedNow,provider,model});
+  return {analyzed,quota:usedNow,provider,model};
 }
 async function sendTelegram(botToken,chatId,text) {
   if (!botToken) throw new Error("Telegram bot token missing");
