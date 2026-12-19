@@ -1195,8 +1195,8 @@ function commonsSemanticTokens(value) {
     [/гололед|ледян|снег|мороз|метел|погод|синоптик/,"ice winter snow weather road freezing"],
     [/наводнен|ливен|ураган|шторм|тайфун|смерч|землетряс|цунами|лавин|снежн.*бур/,"flood storm hurricane earthquake tsunami avalanche"],
     [/пожар|возгоран|горел|дым|лесн.*пожар/,"fire wildfire smoke building firefighters"],
-    [/дтп|авари|столкнов|сбил|наезд|поезд|железнодорож|самолет|авиац|метро|аэропорт|паром|корабл|судно/,"traffic accident railway train airplane airport metro ship ferry"],
-    [/дрон|бпла|беспилот|квадрокоптер/,"drone unmanned aircraft"],
+    [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/,"missile rocket drone unmanned air defense aircraft"],
+    [/дтп|авари|столкнов|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)|поезд|железнодорож|самолет|авиац|метро|аэропорт|паром|корабл|судно/,"traffic accident railway train airplane airport metro ship ferry"],
     [/взрыв|обстрел|удар|ракет|атак|бомбард|войн|военн|фронт|боев/,"military conflict missile strike army"],
     [/протест|митинг|демонстрац|забастов/,"protest demonstration crowd strike"],
     [/выбор|голосован|избирател/,"election ballot voting campaign"],
@@ -1242,7 +1242,7 @@ function buildExpandedImageQueries(post,limit=6) {
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
   const sourceText=headline+" "+topicText+" "+String(post.summary||post.text||"");
   const semantic=commonsSemanticTokens(sourceText);
-  const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration"]);
+  const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","missile","rocket","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration"]);
   const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","japan","tokyo","italy","rome","milan","spain","madrid","barcelona","kingdom","london","india","delhi","egypt","cairo","saudi","arabia","riyadh","emirates","dubai","canada","toronto","ottawa","brazil","australia","sydney"]);
   const events=[...new Set(semantic.filter(token=>eventTerms.has(token)))];
   const places=[...new Set(semantic.filter(token=>placeTerms.has(token)))];
@@ -1283,7 +1283,19 @@ function imageCandidateScore(post,page,metadata) {
   const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
   const matched=core.filter(token=>candidateTokens.has(token));
   const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
-  const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(String(post.topic||"")+" "+String(post.headline||""));
+  const headlineContext=String(post.headline||"")+" "+String(post.topic||"");
+  const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(headlineContext);
+  const eventSpecific=[
+    [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/i,["missile","rocket","drone","unmanned","uav"]],
+    [/пожар|возгоран|горел|лесн.*пожар/i,["fire","wildfire","firefighters","smoke"]],
+    [/наводнен|затоплен|паводок/i,["flood","flooding"]],
+    [/землетряс|сейсмич/i,["earthquake","seismic"]],
+    [/дтп|авари|столкнов|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)/i,["accident","crash","collision","traffic"]],
+    [/протест|митинг|демонстрац|забастов/i,["protest","demonstration","rally"]]
+  ];
+  for(const [pattern,tokens] of eventSpecific) {
+    if(pattern.test(headlineContext)&&!tokens.some(token=>candidateTokens.has(token))) return null;
+  }
   if(matched.length<2) return null;
   if(headlineTokens.length>=2&&headlineMatched.length<1) return null;
   if(sensitive&&headlineMatched.length<1) return null;
