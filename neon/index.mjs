@@ -11,7 +11,7 @@ function getSqlClient() {
 }
 const APP_NAME = "RBN Agency";
 const DEFAULT_MODEL = "openrouter/free";
-const MAX_AI_BATCH = 36;
+const MAX_AI_BATCH = 12;
 const DAILY_AI_LIMIT = 45;
 const query = (text, params = []) => getSqlClient().query(text, params);
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
@@ -545,6 +545,32 @@ async function runTick() {
     return result;
   } finally { await releaseLock(); }
 }
+async function runAiBacklogTick() {
+  const before=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
+  const remainingBefore=Number(before[0]?.count||0);
+  if (!remainingBefore) {
+    log("ai_boost_queue_empty");
+    return {ok:true,complete:true,remaining:0};
+  }
+  const lockAcquired=await acquireLock();
+  if (!lockAcquired) {
+    log("ai_boost_lock_skipped",{remaining:remainingBefore});
+    return {skipped:"worker_locked",remaining:remainingBefore};
+  }
+  try {
+    const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
+    if (!credentials.openRouterKey) throw new Error("OpenRouter key is missing");
+    const ai=await analyzeBatch(credentials.openRouterKey,config);
+    const scheduledAssigned=await scheduleQueuedPosts();
+    const after=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
+    const remaining=Number(after[0]?.count||0);
+    const result={ok:true,ai,scheduledAssigned,remaining,complete:remaining===0};
+    log("ai_boost_tick_complete",result);
+    return result;
+  } finally {
+    await releaseLock();
+  }
+}
 async function diagnostic() {
   const report={database:false,decrypt:false,telegram:false,openrouter:false,sources:{}};
   await query("SELECT 1 AS ok");report.database=true;
@@ -635,7 +661,9 @@ async function handle(request) {
       const token=await internalRouteToken();
       const result=token && path==="/internal/publish/"+token
         ? await runPublicationTick()
-        : await runTick();
+        : token && path==="/internal/ai-boost/"+token
+          ? await runAiBacklogTick()
+          : await runTick();
       return json({ok:true,invocationId:neonInvocationId,result});
     } catch (error) {
       log("trigger_tick_failed",{path:loggedPath,error:String(error.message||error).slice(0,300)});
@@ -689,7 +717,8 @@ async function handle(request) {
   const diagnosticMatch = Boolean(routeToken && path==="/internal/diagnostic/"+routeToken);
   const tickMatch = Boolean(routeToken && path==="/internal/tick/"+routeToken);
   const publishMatch = Boolean(routeToken && path==="/internal/publish/"+routeToken);
-  if (path.startsWith("/internal/")) log("internal_route_probe",{method:request.method,tokenAvailable:Boolean(routeToken),diagnosticMatch,tickMatch,publishMatch,pathLength:path.length});
+  const aiBoostMatch = Boolean(routeToken && path==="/internal/ai-boost/"+routeToken);
+  if (path.startsWith("/internal/")) log("internal_route_probe",{method:request.method,tokenAvailable:Boolean(routeToken),diagnosticMatch,tickMatch,publishMatch,aiBoostMatch,pathLength:path.length});
   if (internalMethod && diagnosticMatch) {
     try {return json(await diagnostic());}
     catch(error){log("diagnostic_failed",{error:String(error.message||error).slice(0,240)});return json({ok:false,error:String(error.message||error).slice(0,240)},500);}
@@ -702,6 +731,10 @@ async function handle(request) {
   if (internalMethod && publishMatch) {
     try {return json(await runPublicationTick());}
     catch(error){log("publication_tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
+  }
+  if (internalMethod && aiBoostMatch) {
+    try {return json(await runAiBacklogTick());}
+    catch(error){log("ai_boost_tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
   }
   return json({error:"Not found"},404);
 }
