@@ -19,8 +19,8 @@ The database stores public settings in `news_app_config.public_config` and encry
 - First successful poll of a new source establishes a cursor; historic posts are not backfilled into the news channel. Existing sources are paginated backwards between polls to avoid gaps.
 - New messages are saved with source/message deduplication.
 - OpenRouter model is read from saved public config. Use `openrouter/free` for the free router.
-- AI requests are batched (up to 8 Telegram posts per request) and capped at 45/day to leave headroom below provider limits.
-- Urgent items are published separately; regular items are queued and released as individual news cards every 15 minutes. Source photos are attached when Telegram exposes a usable image URL; otherwise Telegram link previews remain enabled.
+- AI requests are batched (up to 36 Telegram posts per request) and capped at 45/day to leave headroom below provider limits.
+- Urgent items are published separately; regular items are queued and released as individual news cards one per minute. Source photos are attached when Telegram exposes a usable image URL; otherwise Telegram link previews remain enabled.
 - The worker compares only the monitored Telegram sources. There is no independent web fact-check in this deployment; single-source claims are labelled as unverified, and statements by parties are attributed.
 
 ## Cron
