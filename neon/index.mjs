@@ -528,7 +528,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
     const isNews=item.is_news===true&&item.should_publish!==false;
     const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
-    const sourceHeadline=String(post.text||"").split(/\\r?\\n/)[0].trim();
+    const sourceHeadline=String(post.text||"").split(/\r?\n/)[0].trim();
     const headlineEcho=repeatsSourceHeadline(sourceHeadline,String(item.summary||""));
     const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
     const editorialRejected=headlineEcho||insufficientRiaSource;
