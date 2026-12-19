@@ -361,17 +361,53 @@ async function diagnostic() {
     sourceCount:Array.isArray(row.public_config?.sources)?row.public_config.sources.length:0,
     secretFields:Object.keys(secrets).map(normalizeKey),botTokenFound:Boolean(credentials.botToken),openRouterKeyFound:Boolean(credentials.openRouterKey),
     telegramApiIdFound:Boolean(credentials.telegramApiId),telegramApiHashFound:Boolean(credentials.telegramApiHash)};
+  let botIdentity=null;
   if (credentials.botToken) {
-    try {const response=await fetch("https://api.telegram.org/bot"+credentials.botToken+"/getMe",{signal:AbortSignal.timeout(15000)});const data=await response.json();report.telegram=Boolean(data.ok);report.telegramBot=data.ok?data.result.username:"getMe failed";}
-    catch(error){report.telegramError=String(error.message||error).slice(0,180);}
+    try {
+      const response=await fetch("https://api.telegram.org/bot"+credentials.botToken+"/getMe",{signal:AbortSignal.timeout(15000)});
+      const data=await response.json();
+      report.telegram=Boolean(data.ok);
+      report.telegramBot=data.ok?data.result.username:"getMe failed";
+      if (data.ok) botIdentity=data.result;
+    } catch(error) { report.telegramError=String(error.message||error).slice(0,180); }
+    if (botIdentity && row.public_config?.target_channel) {
+      try {
+        const base="https://api.telegram.org/bot"+credentials.botToken+"/";
+        const chatResponse=await fetch(base+"getChat",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({chat_id:row.public_config.target_channel}),signal:AbortSignal.timeout(15000)});
+        const chatData=await chatResponse.json();
+        if (!chatData.ok) report.channel={ok:false,error:String(chatData.description||"getChat failed").slice(0,160)};
+        else {
+          const memberResponse=await fetch(base+"getChatMember",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({chat_id:row.public_config.target_channel,user_id:botIdentity.id}),signal:AbortSignal.timeout(15000)});
+          const memberData=await memberResponse.json();
+          report.channel={
+            ok:Boolean(memberData.ok),
+            title:chatData.result.title||chatData.result.username||row.public_config.target_channel,
+            type:chatData.result.type,
+            status:memberData.ok?memberData.result.status:"unknown",
+            canPostMessages:memberData.ok?(memberData.result.status==="creator" || memberData.result.status==="administrator" && memberData.result.can_post_messages!==false):false,
+            error:memberData.ok?null:String(memberData.description||"getChatMember failed").slice(0,160)
+          };
+        }
+      } catch(error) { report.channel={ok:false,error:String(error.message||error).slice(0,160)}; }
+    }
   }
   if (credentials.openRouterKey) {
     try {const content=await openRouterChat(credentials.openRouterKey,row.public_config?.model||DEFAULT_MODEL,[{role:"user",content:"Ответь ровно одним словом: OK"}],128);report.openrouter=Boolean(content);}
     catch(error){report.openrouterError=String(error.message||error).slice(0,240);}
   }
   for (const source of (Array.isArray(row.public_config?.sources)?row.public_config.sources:[])) {
-    try {const posts=await fetchSource(String(source).replace(/^@/,""));report.sources[source]={ok:true,recentPosts:posts.length};}
-    catch(error){report.sources[source]={ok:false,error:String(error.message||error).slice(0,160)};}
+    try {
+      const clean=String(source).replace(/^@/,"");
+      const posts=await fetchSource(clean);
+      const item={ok:true,recentPosts:posts.length};
+      if (!posts.length) {
+        const response=await fetch("https://t.me/s/"+encodeURIComponent(clean),{headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.0)"},signal:AbortSignal.timeout(15000)});
+        const html=await response.text();
+        item.postReferences=(html.match(/data-post="/g)||[]).length;
+        item.textBlocks=(html.match(/tgme_widget_message_text/g)||[]).length;
+      }
+      report.sources[source]=item;
+    } catch(error) { report.sources[source]={ok:false,error:String(error.message||error).slice(0,160)}; }
   }
   log("diagnostic_complete",report);return report;
 }
