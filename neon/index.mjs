@@ -149,8 +149,9 @@ function parseRiaRss(xml) {
     if (!title || !link || Number.isNaN(date.getTime())) continue;
     const text=[title,description].filter(Boolean).join("\\n\\n").slice(0,12000);
     if (text.length<20) continue;
-    const digest=createHash("sha256").update(link).digest("hex").slice(0,13);
-    const messageId=Number(BigInt("0x"+digest));
+    const digest=createHash("sha256").update(link).digest("hex").slice(0,3);
+    const timePart=BigInt(Math.floor(date.getTime()/1000))*1000n;
+    const messageId=Number(timePart+BigInt(parseInt(digest,16)%1000));
     posts.push({
       source:"rian_ru",
       source_title:"РИА Новости",
