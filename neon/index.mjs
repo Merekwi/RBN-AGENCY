@@ -424,11 +424,11 @@ async function openRouterChat(apiKey,model,messages,maxTokens=2400) {
   }
   return content;
 }
-async function kyrunePoolChat(messages) {
+async function kyrunePoolChat(messages,model="kyrune-mini-1.0-free") {
   const response=await fetch(KYRUNE_PUBLIC_CHAT_URL,{
     method:"POST",
     headers:{"origin":"https://merekwi.github.io","content-type":"application/json","accept":"application/json"},
-    body:JSON.stringify({kind:"chat",payload:{model:"kyrune-mini-1.0-free",messages,temperature:0.15,max_tokens:6500,response_format:{type:"json_object"}}}),
+    body:JSON.stringify({kind:"chat",payload:{model,messages,stream:false,temperature:0.1,max_tokens:5200,response_format:{type:"json_object"}}}),
     signal:AbortSignal.timeout(90000),
   });
   const raw=await response.text();
@@ -522,7 +522,7 @@ function analysisPrompt(posts) {
     "Входные сообщения: "+JSON.stringify(posts),
   ].join("\n\n");
 }
-async function analyzeBatch(apiKey,config,provider="openrouter") {
+async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=null) {
   const quota=await getQuota(provider);
   const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
   if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
@@ -545,9 +545,9 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
     {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
     {role:"user",content:analysisPrompt(safePosts)},
   ];
-  const model=provider==="kyrune"?"kyrune-mini-1.0-free":(config.model||DEFAULT_MODEL);
+  const model=provider==="kyrune"?(modelOverride||"kyrune-mini-1.0-free"):(config.model||DEFAULT_MODEL);
   const content=provider==="kyrune"
-    ? await kyrunePoolChat(messages)
+    ? await kyrunePoolChat(messages,model)
     : await openRouterChat(apiKey,model,messages,9000);
   let result;
   try {
@@ -562,7 +562,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
       {role:"assistant",content:String(content||"").slice(0,1800)},
       {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь ответ. Верни только один валидный JSON-объект вида {\"items\":[{"id":123,"is_news":true,"importance":5,"urgency":"normal","topic":"...","regions":[],"headline":"...","summary":"...","why_it_matters":"","certainty":"medium","claims":"...","uncertainties":"...","corroborating_sources":1,"duplicate_of":null,"should_publish":true}]}. В массиве обязательно должен быть ровно один результат для каждого входного id. Сохрани исходные id, не добавляй Markdown, пояснений и текста до или после JSON."}
     ];
-    const retryContent=await kyrunePoolChat(retryMessages);
+    const retryContent=await kyrunePoolChat(retryMessages,model);
     result=normalizeAiResult(retryContent,safePosts);
     log("kyrune_output_retry_succeeded",{responseLength:String(retryContent||"").length,itemCount:result.items.length});
   }
@@ -1168,11 +1168,27 @@ async function runAiBacklogTick() {
           : new Date(Date.now()+10*60*1000).toISOString();
         await setRuntime("kyrune_pool_paused_until",pauseUntil);
         log("kyrune_pool_request_failed",{error:message,pauseUntil});
-        const latestOpenQuota=await getQuota("openrouter");
-        if(credentials.openRouterKey&&latestOpenQuota.used<OPENROUTER_DAILY_LIMIT) {
-          provider="openrouter";
-          ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
-        } else throw kyruneError;
+        // Kyrune Mini may be exhausted or return malformed content. Try the shared GLM pool before falling back to the daily-capped OpenRouter quota.
+        for (const alternateModel of ["glm-5.3-flash","glm-5.3"]) {
+          const latestPoolQuota=await getQuota("kyrune");
+          if(latestPoolQuota.used>=KYRUNE_POOL_DAILY_LIMIT) break;
+          try {
+            ai=await analyzeBatch(null,config,"kyrune",alternateModel);
+            provider="kyrune:"+alternateModel;
+            await setRuntime("kyrune_pool_paused_until","");
+            log("kyrune_alternate_model_recovered",{model:alternateModel,analyzed:ai.analyzed||0});
+            break;
+          } catch(alternateError) {
+            log("kyrune_alternate_model_failed",{model:alternateModel,error:String(alternateError.message||alternateError).slice(0,220)});
+          }
+        }
+        if(!ai) {
+          const latestOpenQuota=await getQuota("openrouter");
+          if(credentials.openRouterKey&&latestOpenQuota.used<OPENROUTER_DAILY_LIMIT) {
+            provider="openrouter";
+            ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
+          } else throw kyruneError;
+        }
       }
     } else ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
     const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel,credentials):0;
