@@ -11,7 +11,7 @@ function getSqlClient() {
 }
 const APP_NAME = "RBN Agency";
 const DEFAULT_MODEL = "openrouter/free";
-const MAX_AI_BATCH = 8;
+const MAX_AI_BATCH = 36;
 const DAILY_AI_LIMIT = 45;
 const query = (text, params = []) => getSqlClient().query(text, params);
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
@@ -191,7 +191,7 @@ function parseRiaRss(xml) {
 async function fetchSource(username, afterId = 0) {
   const gathered = new Map();
   let before = null;
-  const maxPages = Number(afterId) > 0 ? 8 : 3;
+  const maxPages = 16;
   for (let page = 0; page < maxPages; page++) {
     const url = "https://t.me/s/" + encodeURIComponent(username) + (before ? "?before=" + encodeURIComponent(before) : "");
     const response = await fetch(url, {
@@ -328,7 +328,7 @@ async function analyzeBatch(apiKey,config) {
   const content=await openRouterChat(apiKey,config.model||DEFAULT_MODEL,[
     {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
     {role:"user",content:analysisPrompt(safePosts)},
-  ],3200);
+  ],9000);
   const result=extractJson(content);
   if (!Array.isArray(result.items)) throw new Error("AI response has no items array");
   await setQuota(quota.key,quota.used+1);
