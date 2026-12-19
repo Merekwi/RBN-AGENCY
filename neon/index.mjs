@@ -358,7 +358,7 @@ function formatNews(post,urgent=false) {
     "\n\n<b>"+htmlEscape(post.headline||"Новость")+"</b>"+
     "\n\n"+htmlEscape(post.summary||post.text||"")+
     (post.why_it_matters?"\n\n💡 <b>Почему это важно:</b> "+htmlEscape(post.why_it_matters):"")+
-    "\n\n🔎 <b>Источник:</b> <a href=\\""+link+"\\">"+source+"</a>"+
+    "\n\n🔎 <b>Источник:</b> <a href='"+link+"'>"+source+"</a>"+
     "\n🧾 <b>Проверка:</b> "+evidence+" · уверенность "+certainty+
     "\n🕒 <b>Время:</b> "+stamp+
     "\n\n<i>RBN Agency · Новости без домыслов</i>";
@@ -372,7 +372,7 @@ function formatPhotoCaption(post,urgent=false) {
   const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   return (urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b>")+
     "\n\n<b>"+headline+"</b>\n\n"+summary+
-    "\n\n🔎 <a href=\\""+link+"\\">Источник: "+source+"</a>"+
+    "\n\n🔎 <a href='"+link+"'>Источник: "+source+"</a>"+
     "\n🧾 Проверка: "+check+" · "+date;
 }
 async function sendTelegramPhoto(botToken,chatId,photo,caption) {
