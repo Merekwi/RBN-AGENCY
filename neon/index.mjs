@@ -191,7 +191,7 @@ function parseRiaRss(xml) {
 async function fetchSource(username, afterId = 0) {
   const gathered = new Map();
   let before = null;
-  const maxPages = Number(afterId) > 0 ? 8 : 1;
+  const maxPages = Number(afterId) > 0 ? 8 : 3;
   for (let page = 0; page < maxPages; page++) {
     const url = "https://t.me/s/" + encodeURIComponent(username) + (before ? "?before=" + encodeURIComponent(before) : "");
     const response = await fetch(url, {
@@ -216,7 +216,7 @@ async function fetchSource(username, afterId = 0) {
     }
     for (const post of pagePosts) gathered.set(post.message_id, post);
     const oldest = Math.min(...pagePosts.map(post => post.message_id));
-    if (!(Number(afterId) > 0) || oldest <= Number(afterId) || !Number.isSafeInteger(oldest)) break;
+    if ((Number(afterId) > 0 && oldest <= Number(afterId)) || !Number.isSafeInteger(oldest)) break;
     if (before && oldest >= Number(before)) break;
     before = oldest;
   }
@@ -237,9 +237,16 @@ async function collectSources(config) {
       summary.pages+=Math.max(1,Math.ceil(posts.length/20));
       const newest=Math.max(...posts.map(p=>p.message_id));
       if (!state.length) {
-        await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO NOTHING",[username,newest]);
+        const cutoff=Date.now()-24*60*60*1000;
+        const seedPosts=posts.filter(p=>new Date(p.posted_at).getTime()>=cutoff);
+        for (const post of seedPosts) {
+          const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null]);
+          summary.inserted+=inserted.length;
+        }
+        await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO UPDATE SET last_message_id=GREATEST(public.news_source_state.last_message_id,EXCLUDED.last_message_id),updated_at=now()",[username,newest]);
         summary.baselined++;
-        log("source_baselined",{source:username,last_message_id:newest});
+        log("source_seeded",{source:username,last_message_id:newest,recentPosts:seedPosts.length});
         continue;
       }
       for (const post of posts.filter(p=>p.message_id>lastId)) {
