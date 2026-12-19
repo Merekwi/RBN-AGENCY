@@ -527,10 +527,17 @@ async function collectSources(config) {
         log("source_seeded",{source:username,last_message_id:newest,recentPosts:seedPosts.length});
         continue;
       }
-      for (const post of posts.filter(p=>p.message_id>lastId)) {
-        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,telegraph_url,telegraph_image_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
-          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null,post.telegraph_url||null,post.telegraph_image_url||null]);
-        summary.inserted+=inserted.length;
+      for (const post of posts) {
+        if(post.telegraph_url) {
+          const backfilled=await query("UPDATE public.news_posts SET telegraph_url=COALESCE(telegraph_url,$3),telegraph_image_url=COALESCE(telegraph_image_url,$4) WHERE source=$1 AND message_id=$2 AND status IN ('new','queued','scheduled','urgent_pending') AND (telegraph_url IS NULL OR ($4::text IS NOT NULL AND telegraph_image_url IS NULL)) RETURNING id",
+            [username,post.message_id,post.telegraph_url,post.telegraph_image_url||null]);
+          summary.telegraphBackfilled=(summary.telegraphBackfilled||0)+backfilled.length;
+        }
+        if(post.message_id>lastId) {
+          const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,telegraph_url,telegraph_image_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null,post.telegraph_url||null,post.telegraph_image_url||null]);
+          summary.inserted+=inserted.length;
+        }
       }
       await query("UPDATE public.news_source_state SET last_message_id=GREATEST(last_message_id,$2),updated_at=now() WHERE source=$1",[username,newest]);
     } catch(error) {
