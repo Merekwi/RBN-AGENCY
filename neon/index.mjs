@@ -131,16 +131,22 @@ function stripHtml(value) {
     .replace(/\u00a0/g," ").replace(/[ \t]+\n/g,"\n").replace(/\n{3,}/g,"\n\n").trim();
 }
 function extractTelegramMedia(block) {
+  const source=String(block||"");
   const patterns = [
     /class="[^"]*tgme_widget_message_photo_wrap[^"]*"[^>]*style="[^"]*background-image:[ ]*url[(][ ]*['"]?(https?:[/][/][^)'"]+)/i,
     /class="[^"]*tgme_widget_message_video_thumb[^"]*"[^>]*style="[^"]*background-image:[ ]*url[(][ ]*['"]?(https?:[/][/][^)'"]+)/i,
+    /class="[^"]*tgme_widget_message_link_preview[^"]*"[^>]*style="[^"]*background-image:[ ]*url[(][ ]*['"]?(https?:[/][/][^)'"]+)/i,
     /<video[^>]*poster=['"](https?:[/][/][^'"]+)/i
   ];
-  for (const pattern of patterns) {
-    const match = String(block||"").match(pattern);
-    if (!match) continue;
-    const candidate = decodeEntities(match[1]).trim();
-    try { const parsed = new URL(candidate); if (parsed.protocol === "https:" && candidate.length < 1800) return candidate; } catch {}
+  for(const pattern of patterns) {
+    const match=source.match(pattern);if(!match)continue;
+    const candidate=decodeEntities(match[1]).trim();
+    try{const parsed=new URL(candidate);if(parsed.protocol==="https:"&&candidate.length<1800)return candidate;}catch{}
+  }
+  for(const match of source.matchAll(/<(?:img|source)\b[^>]*>/gi)) {
+    const tag=match[0],raw=htmlAttribute(tag,"src")||htmlAttribute(tag,"data-src")||htmlAttribute(tag,"data-original")||htmlAttribute(tag,"srcset").split(",")[0].trim().split(/\s+/)[0];
+    if(!raw)continue;
+    try{const candidate=new URL(decodeEntities(raw),"https://t.me").toString(),parsed=new URL(candidate);if(parsed.protocol==="https:"&&candidate.length<1800&&!/(?:avatar|emoji|sticker|logo|favicon)/i.test(parsed.pathname))return candidate;}catch{}
   }
   return null;
 }
@@ -168,25 +174,30 @@ function sourceTitle(username) {
 }
 function safeTelegraphPageUrl(candidate) {
   try {
-    const url=new URL(String(candidate||"").trim()),host=url.hostname.toLowerCase();
-    if(url.protocol!=="https:"||url.username||url.password) return null;
-    if(host!=="telegra.ph"&&host!=="graph.org") return null;
-    if(!/^\/[A-Za-z0-9_-]+(?:-[0-9]{2}-[0-9]{2})?\/?$/.test(url.pathname)) return null;
+    const url=new URL(String(candidate||"").trim());
+    if(url.protocol!=="https:"||url.username||url.password)return null;
+    let host=url.hostname.toLowerCase();
+    if(host.startsWith("www.")){host=host.slice(4);url.hostname=host;}
+    if(host!=="telegra.ph"&&host!=="graph.org")return null;
+    const segments=url.pathname.split("/").filter(Boolean);
+    if(segments.length!==1||!/^\/[A-Za-z0-9._~%+-]+\/?$/.test(url.pathname))return null;
     url.search="";url.hash="";
     return url.origin+url.pathname.replace(/\/$/,"");
-  } catch { return null; }
+  }catch{return null;}
 }
 function extractTelegraphArticleUrl(block) {
-  const source=String(block||"").replace(/\\u003a/gi,":").replace(/\\u002f/gi,"/");
-  for(const match of source.matchAll(/<(?:a|link)\b[^>]*>/gi)) {
-    for(const attr of ["href","data-href","data-url"]) {
-      const safe=safeTelegraphPageUrl(htmlAttribute(match[0],attr));
-      if(safe) return safe;
+  const source=String(block||"").replace(/\\u003a/gi,":").replace(/\\u002f/gi,"/").replace(/\\\//g,"/").replace(/&amp;/gi,"&").replace(/&#x2f;/gi,"/");
+  const candidates=[];
+  for(const match of source.matchAll(/<(?:a|link|iframe)\b[^>]*>/gi)) {
+    for(const attr of ["href","data-href","data-url","src"]) {
+      const value=htmlAttribute(match[0],attr);if(value)candidates.push(value);
     }
   }
-  for(const match of source.matchAll(/https?:\/\/(?:www\.)?(?:telegra\.ph|graph\.org)\/[A-Za-z0-9_-]+(?:-[0-9]{2}-[0-9]{2})?(?:[?#][^\s"'<>]*)?/gi)) {
-    const safe=safeTelegraphPageUrl(match[0].replace(/&amp;/gi,"&"));
-    if(safe) return safe;
+  for(const match of source.matchAll(/https?:\/\/(?:www\.)?(?:telegra\.ph|graph\.org)\/[^\s"'<>()[\]]+/gi))candidates.push(match[0]);
+  for(const match of source.matchAll(/(?:www\.)?(?:telegra\.ph|graph\.org)\/[A-Za-z0-9._~%+-]+/gi))candidates.push("https://"+match[0]);
+  for(const candidate of candidates) {
+    const safe=safeTelegraphPageUrl(String(candidate).replace(/[),.;!?]+$/,""));
+    if(safe)return safe;
   }
   return null;
 }
@@ -324,7 +335,15 @@ function parseArticlePage(html,articleUrl) {
   const description=String(meta["og:description"]||meta.description||meta["twitter:description"]||"").replace(/\s+/g," ").trim();
   const body=articleBody.length>=70?articleBody:(description.length>=70?description:"");
   const imageCandidates=[meta["og:image:secure_url"],meta["og:image"],meta["twitter:image"],meta["twitter:image:src"],jsonImage];
-  let image=null;for(const candidate of imageCandidates){image=safeArticleImageUrl(candidate,articleUrl);if(image)break;}
+  for(const match of source.matchAll(/<img\b[^>]*>/gi)) {
+    const tag=match[0],raw=htmlAttribute(tag,"data-src")||htmlAttribute(tag,"data-original")||htmlAttribute(tag,"data-lazy-src")||htmlAttribute(tag,"src")||htmlAttribute(tag,"srcset").split(",")[0].trim().split(/\s+/)[0];
+    if(raw)imageCandidates.push(raw);
+  }
+  let image=null;
+  for(const candidate of imageCandidates) {
+    image=isTelegraphPageUrl(articleUrl)?safeTelegraphImageUrl(candidate,articleUrl):safeArticleImageUrl(candidate,articleUrl);
+    if(image)break;
+  }
   const videoCandidates=[meta["og:video:secure_url"],meta["og:video"],meta["og:video:url"],meta["twitter:player:stream"],jsonVideo];
   for(const match of source.matchAll(/<(?:video|source)\b[^>]*>/gi)) {
     const tag=match[0],candidate=htmlAttribute(tag,"src")||htmlAttribute(tag,"data-src"),type=htmlAttribute(tag,"type");
@@ -341,55 +360,63 @@ function parseArticlePage(html,articleUrl) {
 
 async function enrichTelegraphArticle(post) {
   const articleUrl=safeTelegraphPageUrl(post.telegraph_url);
-  if(!articleUrl||post.telegraph_image_url) return post;
+  if(!articleUrl||post.telegraph_image_url)return post;
+  let page=null,lastError=null;
   try {
     const pageUrl=new URL(articleUrl),path=pageUrl.pathname.replace(/^\//,"");
-    if(!path) return post;
     const apiHosts=pageUrl.hostname==="graph.org"?["https://api.graph.org","https://api.telegra.ph"]:["https://api.telegra.ph","https://api.graph.org"];
-    let page=null,lastError=null;
     for(const apiHost of apiHosts) {
       try {
-        const endpoint=apiHost+"/getPage/"+encodeURIComponent(decodeURIComponent(path))+"?return_content=true";
-        const response=await fetch(endpoint,{
-          headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.6; Telegraph media preview)","accept":"application/json"},
-          signal:AbortSignal.timeout(9000)
+        const response=await fetch(apiHost+"/getPage/"+encodeURIComponent(decodeURIComponent(path))+"?return_content=true",{
+          headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.8; Telegraph media preview)","accept":"application/json"},
+          signal:AbortSignal.timeout(6500)
         });
-        if(!response.ok) throw new Error("Telegraph API HTTP "+response.status);
+        if(!response.ok)throw new Error("Telegraph API HTTP "+response.status);
         const data=await response.json();
-        if(!data?.ok||!data?.result) throw new Error("Telegraph API returned "+String(data?.error||"no page data"));
-        page=data.result;
-        break;
-      } catch(error) { lastError=error; }
+        if(!data?.ok||!data?.result)throw new Error("Telegraph API returned "+String(data?.error||"no page data"));
+        page=data.result;break;
+      }catch(error){lastError=error;}
     }
-    if(!page) throw lastError||new Error("Telegraph API did not return a page");
     const candidates=[];
-    if(page.image_url) candidates.push(page.image_url);
-    function walk(nodes,depth=0) {
-      if(depth>12||!Array.isArray(nodes)) return;
-      for(const node of nodes.slice(0,250)) {
-        if(typeof node==="string"||!node||typeof node!=="object") continue;
-        const tag=String(node.tag||"").toLowerCase(),attrs=node.attrs||{};
-        if(tag==="img"&&(attrs.src||attrs.href)) candidates.push(attrs.src||attrs.href);
-        if(tag==="video"&&(attrs.poster||attrs.src)) candidates.push(attrs.poster||attrs.src);
-        if(Array.isArray(node.children)) walk(node.children,depth+1);
+    if(page) {
+      if(page.image_url)candidates.push(page.image_url);
+      function walk(nodes,depth=0) {
+        if(depth>14||!Array.isArray(nodes))return;
+        for(const node of nodes.slice(0,350)) {
+          if(typeof node==="string"||!node||typeof node!=="object")continue;
+          const tag=String(node.tag||"").toLowerCase(),attrs=node.attrs||{};
+          if(tag==="img")for(const key of ["src","href","data-src","srcset"])if(attrs[key])candidates.push(String(attrs[key]).split(",")[0].trim().split(/\s+/)[0]);
+          if(tag==="video"&&(attrs.poster||attrs.src))candidates.push(attrs.poster||attrs.src);
+          if(Array.isArray(node.children))walk(node.children,depth+1);
+        }
       }
+      walk(page.content||[]);
     }
-    walk(page.content||[]);
     let media=null;
-    for(const candidate of candidates) {
-      media=safeTelegraphImageUrl(candidate,articleUrl);
-      if(media) break;
+    for(const candidate of candidates){media=safeTelegraphImageUrl(candidate,articleUrl);if(media)break;}
+    if(!media) {
+      try {
+        const response=await fetch(articleUrl,{
+          headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.8; Telegraph HTML media fallback)","accept":"text/html,application/xhtml+xml"},
+          redirect:"follow",signal:AbortSignal.timeout(7000)
+        });
+        if(response.ok) {
+          const html=await response.text(),parsed=parseArticlePage(html,articleUrl);
+          if(parsed.image)media=safeTelegraphImageUrl(parsed.image,articleUrl);
+          if(!media)for(const match of html.matchAll(/<(?:img|source)\b[^>]*>/gi)) {
+            const tag=match[0],raw=htmlAttribute(tag,"data-src")||htmlAttribute(tag,"src")||htmlAttribute(tag,"srcset").split(",")[0].trim().split(/\s+/)[0];
+            media=safeTelegraphImageUrl(raw,articleUrl);if(media)break;
+          }
+        }
+      }catch(error){lastError=lastError||error;}
     }
     if(media) {
-      log("telegraph_article_image_found",{postId:Number(post.id),articleHost:pageUrl.hostname,title:String(page.title||"").slice(0,120),candidateCount:candidates.length});
+      log("telegraph_article_image_found",{postId:Number(post.id),articleHost:new URL(articleUrl).hostname,title:String(page?.title||"").slice(0,120),candidateCount:candidates.length,method:page?"api_or_html":"html_fallback"});
       return {...post,telegraph_image_url:media};
     }
-    log("telegraph_article_image_not_found",{postId:Number(post.id),articleHost:pageUrl.hostname,title:String(page.title||"").slice(0,120),candidateCount:candidates.length});
+    log("telegraph_article_image_not_found",{postId:Number(post.id),articleHost:new URL(articleUrl).hostname,title:String(page?.title||"").slice(0,120),candidateCount:candidates.length,apiError:lastError?String(lastError.message||lastError).slice(0,100):null});
     return post;
-  } catch(error) {
-    log("telegraph_article_fetch_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
-    return post;
-  }
+  }catch(error){log("telegraph_article_fetch_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});return post;}
 }
 
 async function enrichRiaArticle(post) {
@@ -1101,16 +1128,18 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   log("ai_batch_processed",{analyzed,quota:usedNow,provider,model});
   return {analyzed,quota:usedNow,provider,model};
 }
-async function sendTelegram(botToken,chatId,text) {
-  if (!botToken) throw new Error("Telegram bot token missing");
-  if (!chatId) throw new Error("Target channel missing");
+async function sendTelegram(botToken,chatId,text,replyToMessageId=null) {
+  if(!botToken)throw new Error("Telegram bot token missing");
+  if(!chatId)throw new Error("Target channel missing");
+  const messageText=String(text);
+  if(messageText.length>4096)throw new Error("Telegram text exceeds 4096 characters; refusing to cut the article");
+  const payload={chat_id:chatId,text:messageText,parse_mode:"HTML",link_preview_options:{is_disabled:false,prefer_large_media:true}};
+  if(Number(replyToMessageId)>0)payload.reply_parameters={message_id:Number(replyToMessageId),allow_sending_without_reply:true};
   const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendMessage",{
-    method:"POST",headers:{"content-type":"application/json"},
-    body:JSON.stringify({chat_id:chatId,text:String(text).slice(0,4000),parse_mode:"HTML",link_preview_options:{is_disabled:false,prefer_large_media:true}}),
-    signal:AbortSignal.timeout(30000),
+    method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload),signal:AbortSignal.timeout(30000)
   });
   const data=await response.json();
-  if (!response.ok||!data.ok) throw new Error("Telegram sendMessage failed: "+String(data.description||response.status).slice(0,200));
+  if(!response.ok||!data.ok)throw new Error("Telegram sendMessage failed: "+String(data.description||response.status).slice(0,200));
   return data.result;
 }
 async function telegramMethod(botToken,method,payload) {
@@ -1167,9 +1196,9 @@ function editorialContextIsDistinct(context,headline,summary) {
 function formatEditorialArticle(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const sourceUrl=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
-  const headlineText=compactEditorialText(post.headline||"Новость",150);
-  const summaryText=compactEditorialText(post.summary||post.text||"",245);
-  const contextText=compactEditorialText(post.why_it_matters||"",100);
+  const headlineText=compactEditorialText(post.headline||"Новость",400);
+  const summaryText=compactEditorialText(post.summary||post.text||"",900);
+  const contextText=compactEditorialText(post.why_it_matters||"",260);
   const headline=htmlEscape(headlineText);
   const summary=htmlEscape(summaryText);
   const context=htmlEscape(contextText);
@@ -1198,7 +1227,11 @@ function formatNews(post,urgent=false) {
   return formatEditorialArticle(post,urgent);
 }
 function formatPhotoCaption(post,urgent=false) {
-  return formatEditorialArticle(post,urgent).slice(0,990);
+  const source=htmlEscape(post.source_title||post.source||"Источник");
+  const headline=htmlEscape(compactEditorialText(post.headline||"Новость",400));
+  const style=editorialTopicStyle(post.topic,post.headline||"",post.summary||"");
+  const header=urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN AGENCY</b>";
+  return header+"  /  <i>"+htmlEscape(style.label)+"</i>\n\n<b>"+headline+"</b>\n📷 Фото к материалу · "+source+"\n<i>Полный текст в сообщении ниже.</i>";
 }
 
 
@@ -1281,9 +1314,10 @@ async function sendTelegramVideo(botToken,chatId,videoUrl,caption,articleUrl="ht
 }
 async function sendTelegramVideoBytes(botToken,chatId,bytes,caption) {
   if(!(bytes instanceof Uint8Array)||bytes.byteLength<12000||bytes.byteLength>50*1024*1024)throw new Error("Video payload is invalid or too large");
+  if(String(caption||"").length>1024)throw new Error("Video caption exceeds Telegram's 1024-character limit; refusing to cut it");
   const endpoint="https://api.telegram.org/bot"+botToken+"/sendVideo";
   for(let attempt=1;attempt<=3;attempt++){
-    const form=new FormData();form.set("chat_id",String(chatId));form.set("caption",String(caption).slice(0,1000));form.set("parse_mode","HTML");form.set("supports_streaming","true");
+    const form=new FormData();form.set("chat_id",String(chatId));form.set("caption",String(caption||""));form.set("parse_mode","HTML");form.set("supports_streaming","true");
     form.set("video",new Blob([bytes],{type:"video/mp4"}),"rbn-source-video.mp4");
     let response,data={};
     try{response=await fetch(endpoint,{method:"POST",body:form,signal:AbortSignal.timeout(70000)});data=await response.json().catch(()=>({}));}
@@ -1298,6 +1332,7 @@ async function sendTelegramVideoBytes(botToken,chatId,bytes,caption) {
 }
 
 async function sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mimeType="image/jpeg",filename="rbn-photo.jpg") {
+  if(String(caption||"").length>1024)throw new Error("Photo caption exceeds Telegram's 1024-character limit; refusing to cut it");
   const mime=detectPhotoMime(bytes,mimeType);
   if(!mime||bytes.byteLength>10*1024*1024) throw new Error("Image payload is invalid or too large");
   const ext=mime==="image/png"?"png":"jpg";
@@ -1306,7 +1341,7 @@ async function sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mimeType="im
   for(let attempt=1;attempt<=3;attempt++) {
     const form=new FormData();
     form.set("chat_id",String(chatId));
-    form.set("caption",String(caption).slice(0,1000));
+    form.set("caption",String(caption||""));
     form.set("parse_mode","HTML");
     form.set("photo",new Blob([bytes],{type:mime}),safeName);
     let response,data={};
@@ -1630,9 +1665,41 @@ function imageCandidateScore(post,page,metadata) {
   const score=matched.length*3+headlineMatched.length*5+Math.round(coverage*14)+Math.round(headlineCoverage*8)+personBonus;
   return {score,title,description};
 }
+function topicImageFallbackSpec(post) {
+  const topic=normalizeNewsTopic(post.topic,post.headline||"",post.summary||"");
+  const specs={
+    "Политика":{queries:["parliament building","government building"],terms:["parliament","government building","national assembly","senate building"]},
+    "Экономика и бизнес":{queries:["financial district","stock exchange building"],terms:["financial district","stock exchange","business district","commercial building"]},
+    "Спорт":{queries:["sports stadium","football stadium"],terms:["sports stadium","football stadium","sports arena","athletics stadium"]},
+    "Культура":{queries:["concert hall","theatre stage"],terms:["concert hall","theatre","theater","museum","performing arts"]},
+    "Наука и технологии":{queries:["research laboratory","computer data center"],terms:["laboratory","research laboratory","data center","computer server","technology"]},
+    "Транспорт":{queries:["public transport train","metro railway station"],terms:["public transport","railway station","metro train","train station","subway"]},
+    "Погода":{queries:["winter snow city","storm weather"],terms:["winter snow","storm","weather","flood","rainfall"]},
+    "Образование":{queries:["university campus","school classroom"],terms:["university campus","school classroom","lecture hall","education building"]},
+    "Здоровье":{queries:["hospital building","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center"]},
+    "Право и суды":{queries:["courthouse building","court building"],terms:["courthouse","court building","justice","law court"]},
+    "Происшествия":{queries:["emergency services","fire station"],terms:["emergency services","fire station","rescue service","police station"]},
+    "Общество":{queries:["city public square","urban street"],terms:["public square","city street","urban community","pedestrian street"]}
+  };
+  return specs[topic]||{queries:["city public square","public buildings"],terms:["public square","public building","city street"]};
+}
+function imageFallbackCandidateScore(post,page,metadata) {
+  const spec=topicImageFallbackSpec(post);
+  const title=String(page.title||"").replace(/^File:/i,"");
+  const description=commonsField(metadata,"ImageDescription");
+  const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
+  const metaText=(title+" "+description+" "+categories).toLowerCase().replace(/[_-]+/g," ");
+  if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner|coat of arms|symbol)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(metaText))return null;
+  const matched=spec.terms.filter(term=>metaText.includes(term));
+  if(!matched.length)return null;
+  const person=primaryNamedImageSubject(post);
+  if(person&&/\b(?:portrait|headshot|person|people)\b/i.test(metaText)&&!imageMetadataNamesPerson(metaText,person))return null;
+  return {score:18+matched.length*8,title,description,topicalFallback:true};
+}
 async function findWikimediaNewsPhoto(post) {
-  const queries=buildExpandedImageQueries(post,8);
-  if(!queries.length) return null;
+  const fallbackSpec=topicImageFallbackSpec(post);
+  const queries=[...new Set([...buildExpandedImageQueries(post,6),...fallbackSpec.queries])].slice(0,8);
+  if(!queries.length)return null;
   const uniquePages=new Map();
   try {
     const searches=[];
@@ -1668,8 +1735,9 @@ async function findWikimediaNewsPhoto(post) {
       let parsedUrl;
       try { parsedUrl=new URL(imageUrl); } catch { continue; }
       if(parsedUrl.protocol!=="https:"||parsedUrl.hostname!=="upload.wikimedia.org") continue;
-      const scored=imageCandidateScore(post,page,metadata);
-      if(!scored) continue;
+      let scored=imageCandidateScore(post,page,metadata);
+      if(!scored)scored=imageFallbackCandidateScore(post,page,metadata);
+      if(!scored)continue;
       const captureDate=commonsCaptureDate(metadata);
       const pageUrl=String(page.fullurl||page.canonicalurl||("https://commons.wikimedia.org/wiki/"+encodeURIComponent(String(page.title||"").replace(/ /g,"_"))));
       let score=scored.score;
@@ -1680,11 +1748,11 @@ async function findWikimediaNewsPhoto(post) {
         else if(ageDays>3650) score-=10;
         if(ageDays>7300&&!historicalStory) score-=12;
       }
-      candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score,title:scored.title});
+      candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score:scored.score,title:scored.title,topicalFallback:Boolean(scored.topicalFallback)});
     }
     candidates.sort((a,b)=>b.score-a.score);
     const selected=candidates[0]||null;
-    if(selected) log("wikimedia_photo_selected",{postId:Number(post.id),title:selected.title,score:selected.score,license:selected.license,captureDate:selected.captureDate,queries});
+    if(selected) log("wikimedia_photo_selected",{postId:Number(post.id),title:selected.title,score:selected.score,license:selected.license,captureDate:selected.captureDate,topicalFallback:selected.topicalFallback,queries});
     else log("wikimedia_photo_not_found",{postId:Number(post.id),queries,candidateCount:uniquePages.size});
     return selected;
   } catch(error) {
@@ -1702,8 +1770,9 @@ async function findOpenverseNewsPhoto(post) {
       return null;
     }
   } catch {}
-  const queries=buildExpandedImageQueries(post,5).slice(0,2);
-  if(!queries.length) return null;
+  const fallbackSpec=topicImageFallbackSpec(post);
+  const queries=[...new Set([...buildExpandedImageQueries(post,3),...fallbackSpec.queries.slice(0,1)])].slice(0,4);
+  if(!queries.length)return null;
   const byId=new Map();
   try {
     for(const queryText of queries) {
@@ -1751,8 +1820,9 @@ async function findOpenverseNewsPhoto(post) {
       if(!isSafePublicHttpsImageUrl(item.url)) continue;
       const tags=Array.isArray(item.tags)?item.tags.map(tag=>String(tag?.name||"")).join(" "):"";
       const metadata={ImageDescription:{value:String(item.title||"")+" "+tags}};
-      const scored=imageCandidateScore(post,{title:String(item.title||""),categories:[]},metadata);
-      if(!scored) continue;
+      let scored=imageCandidateScore(post,{title:String(item.title||""),categories:[]},metadata);
+      if(!scored)scored=imageFallbackCandidateScore(post,{title:String(item.title||""),categories:[]},metadata);
+      if(!scored)continue;
       const licenseUrl=String(item.license_url||"");
       if(!/^https:\/\//i.test(licenseUrl)) continue;
       const landingUrl=String(item.foreign_landing_url||item.detail_url||"");
@@ -1766,7 +1836,8 @@ async function findOpenverseNewsPhoto(post) {
         license,
         licenseVersion:String(item.license_version||""),
         licenseUrl,
-        score:scored.score
+        score:scored.score,
+        topicalFallback:Boolean(scored.topicalFallback)
       });
     }
     candidates.sort((a,b)=>b.score-a.score);
@@ -1786,86 +1857,76 @@ function openversePhotoCaption(post,photo,urgent=false) {
   const source=photo.landingUrl?"<a href='"+htmlEscape(photo.landingUrl)+"'>"+htmlEscape(photo.provider||"Openverse")+"</a>":htmlEscape(photo.provider||"Openverse");
   const licenseLabel=(photo.license==="cc0"?"CC0":photo.license==="pdm"?"Public Domain Mark":photo.license.toUpperCase())+(photo.licenseVersion?" "+htmlEscape(photo.licenseVersion):"");
   const license="<a href='"+htmlEscape(photo.licenseUrl)+"'>"+licenseLabel+"</a>";
-  return (formatPhotoCaption(post,urgent)+"\n\n📷 <i>Фото-иллюстрация</i>: "+author+(title?" · "+title:"")+" · "+source+" · "+license).slice(0,990);
+  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+(photo.topicalFallback?"Тематическая фотоиллюстрация":"Фото-иллюстрация")+"</i>: "+author+(title?" · "+title:"")+" · "+source+" · "+license;
 }
 function commonsPhotoCaption(post,photo,urgent=false) {
   const date=photo.captureDate?" · дата съёмки: "+htmlEscape(photo.captureDate):"";
-  const label=photo.captureDate&&post.posted_at&&new Date(photo.captureDate).getTime()<new Date(post.posted_at).getTime()?"Архивное фото":"Фото-иллюстрация";
+  const label=photo.topicalFallback?"Тематическая фотоиллюстрация":(photo.captureDate&&post.posted_at&&new Date(photo.captureDate).getTime()<new Date(post.posted_at).getTime()?"Архивное фото":"Фото-иллюстрация");
   const author=photo.author?htmlEscape(photo.author.slice(0,120)):"автор не указан";
   const sourceLink="<a href='"+htmlEscape(photo.pageUrl)+"'>Wikimedia Commons</a>";
   const licenseLink=photo.licenseUrl?"<a href='"+htmlEscape(photo.licenseUrl)+"'>"+htmlEscape(photo.license)+"</a>":htmlEscape(photo.license);
-  return (formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+label+"</i>: "+author+" · "+sourceLink+" · "+licenseLink+date).slice(0,990);
+  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+label+"</i>: "+author+" · "+sourceLink+" · "+licenseLink+date;
 }
 
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
+  const fullText=formatNews(post,urgent);
+  if(fullText.length>4096)throw new Error("Article exceeds Telegram's 4096-character text limit; refusing to truncate it");
   if(post.video_url) {
     try {
-      await sendTelegramVideo(botToken,targetChannel,post.video_url,formatPhotoCaption(post,urgent),post.url||"https://t.me");
-      log("source_video_published",{source:post.source,postId:Number(post.id)});
+      const mediaMessage=await sendTelegramVideo(botToken,targetChannel,post.video_url,formatPhotoCaption(post,urgent),post.url||"https://t.me");
+      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      log("source_video_published",{source:post.source,postId:Number(post.id),fullTextLength:fullText.length});
       return true;
-    } catch(error) {
-      log("source_video_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});
-    }
+    } catch(error){log("source_video_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
   }
   const preferredPhotoUrl=post.telegraph_image_url||post.media_url;
   if(preferredPhotoUrl) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,formatPhotoCaption(post,urgent));
-      log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id)});
+      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,formatPhotoCaption(post,urgent));
+      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),fullTextLength:fullText.length});
       return true;
-    } catch(error) {
-      log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,160)});
-    }
+    }catch(error){log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
   }
   const openversePhoto=await findOpenverseNewsPhoto(post);
   if(openversePhoto) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,openversePhotoCaption(post,openversePhoto,urgent));
-      log("openverse_photo_published",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score});
+      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,openversePhotoCaption(post,openversePhoto,urgent));
+      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      log("openverse_photo_published",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,fullTextLength:fullText.length});
       return true;
-    } catch(error) {
-      log("openverse_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});
-    }
+    }catch(error){log("openverse_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
   const commonsPhoto=await findWikimediaNewsPhoto(post);
   if(commonsPhoto) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,commonsPhotoCaption(post,commonsPhoto,urgent));
-      log("wikimedia_photo_published",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate});
+      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,commonsPhotoPhotoCaption(post,commonsPhoto,urgent));
+      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      log("wikimedia_photo_published",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,fullTextLength:fullText.length});
       return true;
-    } catch(error) {
-      log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});
-    }
+    }catch(error){log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
   if(cloudflareCredentials?.cloudflareApiToken&&cloudflareCredentials?.cloudflareAccountId) {
     const quotaKey="cloudflare_ai_quota_exhausted_"+new Date().toISOString().slice(0,10);
-    if(await getRuntime(quotaKey)) {
-      log("cloudflare_news_image_paused",{postId:Number(post.id),reason:"daily_neuron_quota_exhausted"});
-    } else {
-      try {
-        const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
-        if(generated?.bytes) {
-          const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
-          const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
-          await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent),mime,filename);
-          log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota});
-          return true;
-        }
-      } catch(error) {
-        const message=String(error.message||error).slice(0,200);
-        if(/HTTP 429|daily free allocation of [\d,]+ neurons/i.test(message)) {
-          try {await setRuntime(quotaKey,"1");} catch {}
-          log("cloudflare_news_image_quota_exhausted",{postId:Number(post.id),date:new Date().toISOString().slice(0,10),reason:"provider_daily_limit_or_rate_limit"});
-        } else {
-          log("cloudflare_news_image_failed",{postId:Number(post.id),error:message});
-        }
+    if(await getRuntime(quotaKey))log("cloudflare_news_image_paused",{postId:Number(post.id),reason:"daily_neuron_quota_exhausted"});
+    else try {
+      const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
+      if(generated?.bytes) {
+        const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
+        const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
+        const mediaMessage=await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent),mime,filename);
+        await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+        log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,fullTextLength:fullText.length});
+        return true;
       }
+    }catch(error) {
+      const message=String(error.message||error).slice(0,200);
+      if(/HTTP 429|daily free allocation of [\d,]+ neurons/i.test(message)){try{await setRuntime(quotaKey,"1");}catch{}log("cloudflare_news_image_quota_exhausted",{postId:Number(post.id),date:new Date().toISOString().slice(0,10),reason:"provider_daily_limit_or_rate_limit"});}
+      else log("cloudflare_news_image_failed",{postId:Number(post.id),error:message});
     }
-  } else {
-    log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
-  }
+  }else log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
   log("news_published_without_image",{source:post.source,postId:Number(post.id)});
-  await sendTelegram(botToken,targetChannel,formatNews(post,urgent));
+  await sendTelegram(botToken,targetChannel,fullText);
   return true;
 }
 async function claimPublicationSlot() {
