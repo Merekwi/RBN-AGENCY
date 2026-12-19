@@ -1,0 +1,23 @@
+name: Temporary RBN worker probe
+
+on:
+  push:
+    paths:
+      - ".github/workflows/rbn-probe.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call Neon function
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail-with-body --silent --show-error --max-time 60 \
+            --request POST \
+            --header "Content-Type: application/json" \
+            --data '{"source":"github-actions-diagnostic"}' \
+            "https://br-rapid-silence-bh6y87fl-rbnworker.compute.c-10.eu-central-1.aws.neon.tech/"
