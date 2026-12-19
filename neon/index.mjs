@@ -305,7 +305,7 @@ function analysisPrompt(posts) {
     "Ты редактор международного новостного агентства. Анализируй только факты в сообщениях. Не додумывай детали и не превращай заявления сторон в установленные факты.",
     "Верни только валидный JSON объект формата {\"items\":[...]}. Для каждого входного id верни один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary (2-3 предложения по-русски), why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean).",
     "Отделяй факт публикации заявления от истинности заявления. Если источник сообщает слова чиновника, армии, ведомства или стороны конфликта, укажи, что это их заявление. Не используй «подтверждено», если другие независимые источники в переданном наборе не сообщают то же событие.",
-    "Оценивай международную значимость: конфликты, дипломатия, политика, санкции, выборы, безопасность, экономика и крупные международные события. Бытовые, рекламные, спортивные и развлекательные посты обычно помечай is_news=false.",
+    "Это новостная лента, а не только международный дайджест. Считай новостями также значимые события внутри одной страны и города: происшествия, пожары, аварии, суды, решения властей, протесты, экономика, инфраструктура, безопасность, оборонные предприятия, общество. Не понижай importance только из-за локального масштаба. Важные региональные новости обычно 3-7, крупные происшествия 5-9. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы. Для каналов Дождь, Топор Live и других новостных источников сохраняй разнообразие тем, не отдавай предпочтение только политическим заявлениям.",
     "Если два сообщения описывают одно событие, укажи duplicate_of у повторного и corroborating_sources у основного. Не считай перепечатку одного заявления независимым подтверждением.",
     "Важные локальные события не отбрасывай только потому, что они произошли в одном городе или одной стране. Крупные промышленные пожары, аварии на стратегических/оборонных предприятиях, эвакуации, угрозы населению и значимые происшествия должны получать importance 6-9 в зависимости от масштаба. Мелкие бытовые происшествия обычно 1-3.",
     "importance 9-10 означает исключительное событие, требующее немедленного уведомления. Не злоупотребляй срочностью.",
@@ -332,7 +332,7 @@ async function analyzeBatch(apiKey,config) {
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
     const isNews=item.is_news===true&&item.should_publish!==false;
     const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
-    const status=!isNews||importance<Number(config.min_importance||5)?"skipped":
+    const status=!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
@@ -461,6 +461,51 @@ async function publishDigestIfDue(config,credentials) {
   log("digest_cards_published",{count:sent,withMedia:posts.filter(p=>p.media_url).length,intervalMinutes});
   return sent;
 }
+async function scheduleQueuedPosts() {
+  const rows=await query(`
+    WITH base AS (
+      SELECT GREATEST(now()+interval '2 minutes',
+        COALESCE(MAX(scheduled_at)+interval '1 minute',now()+interval '2 minutes')) AS first_at
+      FROM public.news_posts WHERE status IN ('scheduled','publishing')
+    ), ranked AS (
+      SELECT id,row_number() OVER (ORDER BY importance DESC,posted_at ASC,id ASC) AS rn
+      FROM public.news_posts WHERE status='queued'
+    )
+    UPDATE public.news_posts p
+    SET status='scheduled',scheduled_at=base.first_at+(ranked.rn-1)*interval '1 minute'
+    FROM ranked,base WHERE p.id=ranked.id
+    RETURNING p.id,p.scheduled_at
+  `);
+  if(rows.length) log("publication_slots_assigned",{count:rows.length,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
+  return rows.length;
+}
+async function runPublicationTick() {
+  const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
+  if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
+  const claimed=await query(`
+    WITH candidate AS (
+      SELECT id FROM public.news_posts
+      WHERE status='scheduled' AND scheduled_at<=now()
+      ORDER BY scheduled_at ASC,id ASC
+      FOR UPDATE SKIP LOCKED LIMIT 1
+    )
+    UPDATE public.news_posts p SET status='publishing'
+    FROM candidate c WHERE p.id=c.id
+    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
+  `);
+  if(!claimed.length) return {published:0,waiting:true};
+  const post=claimed[0];
+  try {
+    await publishNewsCard(credentials.botToken,config.target_channel,post,false);
+    await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
+    log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline});
+    return {published:1,postId:Number(post.id)};
+  } catch(error) {
+    await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+interval '1 minute' WHERE id=$1",[post.id]);
+    log("scheduled_article_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
+    throw error;
+  }
+}
 async function acquireLock() {
   const rows=await query("UPDATE public.news_worker_lock SET locked_until=now()+interval '12 minutes' WHERE id=true AND locked_until<now() RETURNING id");
   return rows.length>0;
@@ -482,8 +527,8 @@ async function runTick() {
     if (credentials.openRouterKey) ai=await analyzeBatch(credentials.openRouterKey,config);
     else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
     const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel);
-    const digestPublished=await publishDigestIfDue(config,credentials);
-    const result={ok:true,collection,ai,urgentPublished,digestPublished};
+    const scheduledAssigned=await scheduleQueuedPosts();
+    const result={ok:true,collection,ai,urgentPublished,scheduledAssigned};
     log("tick_complete",result);
     return result;
   } finally { await releaseLock(); }
@@ -552,7 +597,7 @@ function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta ch
 async function apiStatus(request) {
   if (!sessionValid(request)) return json({authenticated:false},401);
   const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
-  const counts={new:0,queued:0,published:0,skipped:0,urgent_pending:0};
+  const counts={new:0,queued:0,scheduled:0,publishing:0,published:0,skipped:0,urgent_pending:0};
   for (const row of rows) counts[row.status]=Number(row.count);
   const configRow=await getConfig(),secrets=decryptSecrets(configRow.encrypted_secrets),creds=getCredentials(secrets),quota=await getQuota();
   return json({authenticated:true,database:true,botToken:Boolean(creds.botToken),openRouterKey:Boolean(creds.openRouterKey),
@@ -599,7 +644,7 @@ async function handle(request) {
   if (path==="/"||path==="/setup") return new Response(setupHtml(),{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store"}});
   if (path==="/health") {
     try {await query("SELECT 1 AS ok");const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
-      return json({ok:true,database:true,service:APP_NAME,version:"2.1.0",counts:Object.fromEntries(rows.map(r=>[r.status,Number(r.count)]))});}
+      return json({ok:true,database:true,service:APP_NAME,version:"2.2.0",counts:Object.fromEntries(rows.map(r=>[r.status,Number(r.count)]))});}
     catch(error){return json({ok:false,error:String(error.message||error).slice(0,180)},503);}
   }
   if (path==="/api/login"&&request.method==="POST") {
@@ -628,7 +673,8 @@ async function handle(request) {
   const internalMethod = request.method==="POST" || request.method==="GET";
   const diagnosticMatch = Boolean(routeToken && path==="/internal/diagnostic/"+routeToken);
   const tickMatch = Boolean(routeToken && path==="/internal/tick/"+routeToken);
-  if (path.startsWith("/internal/")) log("internal_route_probe",{method:request.method,tokenAvailable:Boolean(routeToken),diagnosticMatch,tickMatch,pathLength:path.length});
+  const publishMatch = Boolean(routeToken && path==="/internal/publish/"+routeToken);
+  if (path.startsWith("/internal/")) log("internal_route_probe",{method:request.method,tokenAvailable:Boolean(routeToken),diagnosticMatch,tickMatch,publishMatch,pathLength:path.length});
   if (internalMethod && diagnosticMatch) {
     try {return json(await diagnostic());}
     catch(error){log("diagnostic_failed",{error:String(error.message||error).slice(0,240)});return json({ok:false,error:String(error.message||error).slice(0,240)},500);}
@@ -637,6 +683,10 @@ async function handle(request) {
     log("internal_tick_route_matched",{method:request.method});
     try {return json(await runTick());}
     catch(error){log("tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
+  }
+  if (internalMethod && publishMatch) {
+    try {return json(await runPublicationTick());}
+    catch(error){log("publication_tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
   }
   return json({error:"Not found"},404);
 }
