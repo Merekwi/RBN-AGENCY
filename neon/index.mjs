@@ -325,6 +325,7 @@ async function analyzeBatch(apiKey,config) {
   const result=extractJson(content);
   if (!Array.isArray(result.items)) throw new Error("AI response has no items array");
   await setQuota(quota.key,quota.used+1);
+  await setRuntime("last_ai_request_at",new Date().toISOString());
   let analyzed=0;
   const byId=new Map(result.items.map(item=>[Number(item.id),item]));
   for (const post of safePosts) {
@@ -523,15 +524,12 @@ async function runTick() {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
     if (!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized; encrypted secrets preserved");
     const collection=await collectSources(config);
-    let ai={analyzed:0,batches:0,quota:0};
+    let ai={analyzed:0,quota:0};
     if (credentials.openRouterKey) {
-      for(let batch=0;batch<3;batch++) {
-        const part=await analyzeBatch(credentials.openRouterKey,config);
-        ai.analyzed+=Number(part.analyzed||0);
-        ai.quota=Number(part.quota||ai.quota);
-        ai.batches++;
-        if(Number(part.analyzed||0)<MAX_AI_BATCH || part.reason==="daily_limit") break;
-      }
+      const lastAi=await getRuntime("last_ai_request_at");
+      const aiWindowElapsed=!lastAi || Date.now()-new Date(lastAi).getTime()>=32*60*1000;
+      if(aiWindowElapsed) ai=await analyzeBatch(credentials.openRouterKey,config);
+      else log("ai_pacing_wait",{nextEligibleAt:new Date(new Date(lastAi).getTime()+32*60*1000).toISOString()});
     } else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
     const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel);
     const scheduledAssigned=await scheduleQueuedPosts();
