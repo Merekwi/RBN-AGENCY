@@ -2202,8 +2202,14 @@ function adaptiveAiPassBudget(backlog,oldestAgeSeconds) {
 function isKyruneDailyQuotaError(message) {
   return /pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached|daily free allocation|all.{0,20}keys.{0,20}exhausted/i.test(String(message||""));
 }
+function isKyruneTimeoutError(message) {
+  return /timed? ?out|operation was aborted|aborterror/i.test(String(message||""));
+}
+function kyruneModelCooldownKey(model) {
+  return "kyrune_model_cooldown_"+String(model||"").toLowerCase().replace(/[^a-z0-9._-]/g,"_");
+}
 function isKyruneTransientError(message) {
-  return /HTTP 429|rate.?limit|too many requests|timed? ?out|aborted|fetch failed|ECONN|HTTP 5\d\d|network error/i.test(String(message||""));
+  return /HTTP 429|rate.?limit|too many requests|fetch failed|ECONN|HTTP 5\d\d|network error/i.test(String(message||""));
 }
 async function runAiBacklogTick() {
   const before=await query("SELECT count(*)::int AS count,EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
@@ -2243,6 +2249,7 @@ async function runAiBacklogTick() {
     let passes=0,totalAnalyzed=0,providerUsed="none";
     const batches=[];
     let lastFailure="";
+    let timedOutModels=0;
     for(let pass=0;pass<maxPasses;pass++) {
       const countRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
       const remaining=Number(countRows[0]?.count||0);
@@ -2253,11 +2260,18 @@ async function runAiBacklogTick() {
         for(const model of modelOrder) {
           const latest=await getQuota("kyrune");
           if(latest.used>=KYRUNE_POOL_DAILY_LIMIT) break;
+          const modelPauseRaw=await getRuntime(kyruneModelCooldownKey(model));
+          const modelPause=modelPauseRaw?Date.parse(modelPauseRaw):0;
+          if(Number.isFinite(modelPause)&&modelPause>Date.now()) {
+            log("kyrune_model_temporarily_skipped",{model,cooldownUntil:new Date(modelPause).toISOString()});
+            continue;
+          }
           try {
             const result=await analyzeBatch(null,config,"kyrune",model);
             if(result?.analyzed>0) {
               batchResult=result;batchProvider="kyrune";preferredModel=model;
               await setRuntime("kyrune_pool_paused_until","");
+              await setRuntime(kyruneModelCooldownKey(model),"");
               break;
             }
             if(result?.reason==="daily_limit") break;
@@ -2270,6 +2284,14 @@ async function runAiBacklogTick() {
               await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
               log("kyrune_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:new Date(pauseUntil).toISOString()});
               break;
+            }
+            if(isKyruneTimeoutError(lastFailure)) {
+              timedOutModels++;
+              const modelCooldownUntil=Date.now()+3*60*1000;
+              await setRuntime(kyruneModelCooldownKey(model),new Date(modelCooldownUntil).toISOString());
+              log("kyrune_model_timeout_cooldown",{model,error:lastFailure,cooldownUntil:new Date(modelCooldownUntil).toISOString(),tryingNextModel:true});
+              // A slow model does not mean all six pool keys are exhausted.
+              continue;
             }
             if(isKyruneTransientError(lastFailure)) {
               kyruneBlocked=true;
@@ -2293,7 +2315,13 @@ async function runAiBacklogTick() {
         }
       }
       if(!batchResult||Number(batchResult.analyzed||0)<=0) {
-        log("ai_adaptive_pass_stopped",{pass:pass+1,maxPasses,remaining,lastFailure,kyruneBlocked,preferredModel});
+        if(timedOutModels>=2&&!kyruneBlocked) {
+          pauseUntil=Date.now()+45_000;
+          kyruneBlocked=true;
+          await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
+          log("kyrune_pool_short_cooldown_after_model_timeouts",{timedOutModels,pauseUntil:new Date(pauseUntil).toISOString()});
+        }
+        log("ai_adaptive_pass_stopped",{pass:pass+1,maxPasses,remaining,lastFailure,kyruneBlocked,preferredModel,timedOutModels});
         break;
       }
       passes++;
