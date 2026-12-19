@@ -1268,6 +1268,93 @@ async function findWikimediaNewsPhoto(post) {
   }catch(error){log("wikimedia_photo_search_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180),queries:uniquePlans.map(x=>x.join(" "))});return null;}
 }
 
+
+async function findOpenverseNewsPhoto(post) {
+  const sourceText=String(post.headline||"")+" "+String(post.topic||"")+" "+String(post.regions||"")+" "+String(post.summary||post.text||"");
+  const translated=commonsSemanticTokens(sourceText);
+  const eventTerms=new Set(["ice","fire","firefighters","traffic","accident","train","railway","airplane","drone","military","protest","election","parliament","government","cybersecurity","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","medical","ambulance","paramedic","doctor","hospital","police","court","crime","fraud","scam","construction","school","university","economy","bank"]);
+  const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","czech","republic"]);
+  const events=[...new Set(translated.filter(token=>eventTerms.has(token)))];
+  const places=[...new Set(translated.filter(token=>placeTerms.has(token)))];
+  const identity=[...new Set(sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[])].map(token=>token.toLowerCase()).filter(token=>!COMMONS_STOPWORDS.has(token)).slice(0,4);
+  const queries=[];
+  const addQuery=value=>{const query=String(value||"").replace(/\s+/g," ").trim();if(query&&!queries.includes(query))queries.push(query);};
+  if(events.length&&places.length)addQuery(events[0]+" "+places[0]);
+  if(events.length>1&&places.length)addQuery(events[1]+" "+places[0]);
+  if(events.length)addQuery(events.slice(0,2).join(" "));
+  if(identity.length&&places.length)addQuery(identity.slice(0,2).join(" ")+" "+places[0]);
+  if(!queries.length&&translated.length)addQuery(translated.slice(0,4).join(" "));
+  const selectedQueries=queries.slice(0,3);
+  if(!selectedQueries.length)return null;
+  try {
+    const searches=await Promise.all(selectedQueries.map(async queryText=>{
+      const params=new URLSearchParams({
+        q:queryText,
+        license:"cc0,by,by-sa,pdm",
+        category:"photograph",
+        size:"large",
+        aspect_ratio:"wide",
+        page_size:"20",
+        page:"1"
+      });
+      const endpoint="https://api.openverse.org/v1/images/?"+params.toString();
+      const response=await fetch(endpoint,{
+        headers:{"user-agent":"RBNAgency/2.6 (news image discovery)","accept":"application/json"},
+        signal:AbortSignal.timeout(10000)
+      });
+      if(!response.ok)throw new Error("Openverse HTTP "+response.status);
+      const data=await response.json();
+      return {query:queryText,results:Array.isArray(data?.results)?data.results:[]};
+    }));
+    const byId=new Map();
+    for(const result of searches)for(const item of result.results)if(item?.id&&!byId.has(item.id))byId.set(item.id,item);
+    const candidates=[];
+    for(const item of byId.values()) {
+      const license=String(item.license||"").toLowerCase();
+      if(!["cc0","pdm","by","by-sa"].includes(license))continue;
+      if(item.mature===true)continue;
+      if(!["jpg","jpeg","png"].includes(String(item.filetype||"").toLowerCase()))continue;
+      if(Number(item.width||0)<600||Number(item.height||0)<340)continue;
+      if(!isSafePublicHttpsImageUrl(item.url))continue;
+      const tags=Array.isArray(item.tags)?item.tags.map(tag=>String(tag?.name||"")).join(" "):"";
+      const metadata={ImageDescription:{value:String(item.title||"")+" "+tags+" "+String(item.creator||"")}};
+      const scored=imageCandidateScore(post,{title:String(item.title||""),categories:[]},metadata);
+      if(!scored)continue;
+      const licenseUrl=String(item.license_url||"");
+      if(!/^https:\/\//i.test(licenseUrl))continue;
+      const landingUrl=String(item.foreign_landing_url||item.detail_url||"");
+      const safeLanding=isSafePublicHttpsImageUrl(landingUrl)?landingUrl:"";
+      candidates.push({
+        url:String(item.url),
+        landingUrl:safeLanding,
+        title:String(item.title||"").slice(0,160),
+        creator:String(item.creator||"").slice(0,140),
+        provider:String(item.provider||item.source||"Openverse").slice(0,80),
+        license,
+        licenseVersion:String(item.license_version||""),
+        licenseUrl,
+        score:scored.score
+      });
+    }
+    candidates.sort((a,b)=>b.score-a.score);
+    const selected=candidates[0]||null;
+    if(selected)log("openverse_photo_selected",{postId:Number(post.id),title:selected.title,provider:selected.provider,license:selected.license,score:selected.score,queries:selectedQueries});
+    else log("openverse_photo_not_found",{postId:Number(post.id),queries:selectedQueries,candidateCount:byId.size});
+    return selected;
+  } catch(error) {
+    log("openverse_photo_search_failed",{postId:Number(post.id),queries:selectedQueries,error:String(error.message||error).slice(0,180)});
+    return null;
+  }
+}
+function openversePhotoCaption(post,photo,urgent=false) {
+  const author=photo.creator?htmlEscape(photo.creator):"автор не указан";
+  const title=photo.title?htmlEscape(photo.title.slice(0,100)):"";
+  const source=photo.landingUrl?"<a href='"+htmlEscape(photo.landingUrl)+"'>"+htmlEscape(photo.provider||"Openverse")+"</a>":htmlEscape(photo.provider||"Openverse");
+  const licenseLabel=(photo.license==="cc0"?"CC0":photo.license==="pdm"?"Public Domain Mark":photo.license.toUpperCase())+(photo.licenseVersion?" "+htmlEscape(photo.licenseVersion):"");
+  const license="<a href='"+htmlEscape(photo.licenseUrl)+"'>"+licenseLabel+"</a>";
+  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>Фото-иллюстрация</i>: "+author+(title?" · "+title:"")+" · "+source+" · "+license;
+}
+
 function commonsPhotoCaption(post,photo,urgent=false) {
   const date=photo.captureDate?" · дата съёмки: "+htmlEscape(photo.captureDate):"";
   const label=photo.captureDate&&post.posted_at&&new Date(photo.captureDate).getTime()<new Date(post.posted_at).getTime()?"Архивное фото":"Фото-иллюстрация";
@@ -1293,6 +1380,16 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       return true;
     } catch(error) {
       log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,160)});
+    }
+  }
+  const openversePhoto=await findOpenverseNewsPhoto(post);
+  if(openversePhoto) {
+    try {
+      await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,openversePhotoCaption(post,openversePhoto,urgent));
+      log("openverse_photo_published",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score});
+      return true;
+    } catch(error) {
+      log("openverse_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});
     }
   }
   const commonsPhoto=await findWikimediaNewsPhoto(post);
