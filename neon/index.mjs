@@ -381,7 +381,13 @@ async function acquireLock() {
 }
 async function releaseLock() { await query("UPDATE public.news_worker_lock SET locked_until='-infinity' WHERE id=true"); }
 async function runTick() {
-  if (!await acquireLock()) return {skipped:"worker_locked"};
+  log("tick_started");
+  const lockAcquired=await acquireLock();
+  if (!lockAcquired) {
+    log("tick_lock_skipped");
+    return {skipped:"worker_locked"};
+  }
+  log("tick_lock_acquired");
   try {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
     if (!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized; encrypted secrets preserved");
@@ -468,7 +474,7 @@ async function apiStatus(request) {
     aiRequests:quota.used,sources:Array.isArray(configRow.public_config?.sources)?configRow.public_config.sources:[]});
 }
 async function handle(request) {
-  const url=new URL(request.url),path=url.pathname;
+  const url=new URL(request.url),path=(url.pathname||"/").replace(/\\/+$/,"")||"/";
   if (path==="/"||path==="/setup") return new Response(setupHtml(),{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store"}});
   if (path==="/health") {
     try {await query("SELECT 1 AS ok");const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
@@ -498,11 +504,16 @@ async function handle(request) {
     return json({ok:true,config:cfg});
   }
   const routeToken = await internalRouteToken();
-  if (routeToken && path==="/internal/diagnostic/"+routeToken && request.method==="POST") {
+  const internalMethod = request.method==="POST" || request.method==="GET";
+  const diagnosticMatch = Boolean(routeToken && path==="/internal/diagnostic/"+routeToken);
+  const tickMatch = Boolean(routeToken && path==="/internal/tick/"+routeToken);
+  if (path.startsWith("/internal/")) log("internal_route_probe",{method:request.method,tokenAvailable:Boolean(routeToken),diagnosticMatch,tickMatch,pathLength:path.length});
+  if (internalMethod && diagnosticMatch) {
     try {return json(await diagnostic());}
     catch(error){log("diagnostic_failed",{error:String(error.message||error).slice(0,240)});return json({ok:false,error:String(error.message||error).slice(0,240)},500);}
   }
-  if (routeToken && path==="/internal/tick/"+routeToken && request.method==="POST") {
+  if (internalMethod && tickMatch) {
+    log("internal_tick_route_matched",{method:request.method});
     try {return json(await runTick());}
     catch(error){log("tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
   }
