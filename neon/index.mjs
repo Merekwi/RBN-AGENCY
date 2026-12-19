@@ -1297,13 +1297,23 @@ async function findWikimediaNewsPhoto(post) {
   if(!queries.length) return null;
   const uniquePages=new Map();
   try {
-    const searches=await Promise.all(queries.map(async queryText=>{
-      const url=COMMONS_API+"?action=query&generator=search&gsrsearch="+encodeURIComponent(queryText)+"&gsrnamespace=6&gsrlimit=30&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1600&cllimit=18&format=json&formatversion=2";
-      const response=await fetch(url,{headers:{"user-agent":"RBNAgency/2.7 (editorial news image discovery)","accept":"application/json"},signal:AbortSignal.timeout(11000)});
-      if(!response.ok) throw new Error("Wikimedia Commons HTTP "+response.status);
-      const data=await response.json();
-      return {query:queryText,pages:Array.isArray(data?.query?.pages)?data.query.pages:[]};
-    }));
+    const searches=[];
+    for(let offset=0;offset<queries.length;offset+=3) {
+      const batch=queries.slice(offset,offset+3);
+      const results=await Promise.all(batch.map(async queryText=>{
+        try {
+          const url=COMMONS_API+"?action=query&generator=search&gsrsearch="+encodeURIComponent(queryText)+"&gsrnamespace=6&gsrlimit=25&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1600&cllimit=18&format=json&formatversion=2";
+          const response=await fetch(url,{headers:{"user-agent":"RBNAgency/2.7 (editorial news image discovery)","accept":"application/json"},signal:AbortSignal.timeout(11000)});
+          if(!response.ok) throw new Error("Wikimedia Commons HTTP "+response.status);
+          const data=await response.json();
+          return {query:queryText,pages:Array.isArray(data?.query?.pages)?data.query.pages:[]};
+        } catch(error) {
+          log("wikimedia_query_failed",{postId:Number(post.id),query:queryText,error:String(error.message||error).slice(0,150)});
+          return {query:queryText,pages:[]};
+        }
+      }));
+      searches.push(...results);
+    }
     for(const result of searches) for(const page of result.pages) uniquePages.set(page.pageid||page.title,page);
     const candidates=[];
     for(const page of uniquePages.values()) {
@@ -1342,11 +1352,21 @@ async function findWikimediaNewsPhoto(post) {
     return null;
   }
 }
+
 async function findOpenverseNewsPhoto(post) {
-  const queries=buildExpandedImageQueries(post,5);
-  if(!queries.length) return null;
+  const cooldownKey="openverse_rate_limit_until";
   try {
-    const searches=await Promise.all(queries.map(async queryText=>{
+    const cooldownUntil=Number(await getRuntime(cooldownKey))||0;
+    if(cooldownUntil>Date.now()) {
+      log("openverse_search_paused",{postId:Number(post.id),resumeAt:new Date(cooldownUntil).toISOString()});
+      return null;
+    }
+  } catch {}
+  const queries=buildExpandedImageQueries(post,5).slice(0,2);
+  if(!queries.length) return null;
+  const byId=new Map();
+  try {
+    for(const queryText of queries) {
       const params=new URLSearchParams({
         q:queryText,
         license:"cc0,by,by-sa,pdm",
@@ -1354,7 +1374,7 @@ async function findOpenverseNewsPhoto(post) {
         size:"large",
         aspect_ratio:"wide",
         mature:"false",
-        page_size:"30",
+        page_size:"20",
         page:"1"
       });
       const endpoint="https://api.openverse.org/v1/images/?"+params.toString();
@@ -1362,12 +1382,26 @@ async function findOpenverseNewsPhoto(post) {
         headers:{"user-agent":"RBNAgency/2.7 (editorial news image discovery)","accept":"application/json"},
         signal:AbortSignal.timeout(12000)
       });
-      if(!response.ok) throw new Error("Openverse HTTP "+response.status);
+      if(response.status===429) {
+        let delayMs=10*60*1000;
+        const retryAfter=String(response.headers.get("retry-after")||"").trim();
+        if(retryAfter) {
+          const seconds=Number(retryAfter);
+          const parsed=Number.isFinite(seconds)?seconds*1000:Date.parse(retryAfter)-Date.now();
+          if(Number.isFinite(parsed)&&parsed>0) delayMs=Math.min(60*60*1000,Math.max(60*1000,parsed));
+        }
+        const until=Date.now()+delayMs;
+        try {await setRuntime(cooldownKey,String(until));} catch {}
+        log("openverse_rate_limited",{postId:Number(post.id),query:queryText,resumeAt:new Date(until).toISOString(),retryAfter:retryAfter||null});
+        return null;
+      }
+      if(!response.ok) {
+        log("openverse_query_failed",{postId:Number(post.id),query:queryText,status:response.status});
+        continue;
+      }
       const data=await response.json();
-      return {query:queryText,results:Array.isArray(data?.results)?data.results:[]};
-    }));
-    const byId=new Map();
-    for(const result of searches) for(const item of result.results) if(item?.id&&!byId.has(item.id)) byId.set(item.id,item);
+      for(const item of Array.isArray(data?.results)?data.results:[]) if(item?.id&&!byId.has(item.id)) byId.set(item.id,item);
+    }
     const candidates=[];
     for(const item of byId.values()) {
       const license=String(item.license||"").toLowerCase();
@@ -1405,6 +1439,7 @@ async function findOpenverseNewsPhoto(post) {
     return null;
   }
 }
+
 function openversePhotoCaption(post,photo,urgent=false) {
   const author=photo.creator?htmlEscape(photo.creator):"автор не указан";
   const title=photo.title?htmlEscape(photo.title.slice(0,90)):"";
@@ -1462,17 +1497,28 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
     }
   }
   if(cloudflareCredentials?.cloudflareApiToken&&cloudflareCredentials?.cloudflareAccountId) {
-    try {
-      const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
-      if(generated?.bytes) {
-        const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
-        const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
-        await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent),mime,filename);
-        log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota});
-        return true;
+    const quotaKey="cloudflare_ai_quota_exhausted_"+new Date().toISOString().slice(0,10);
+    if(await getRuntime(quotaKey)) {
+      log("cloudflare_news_image_paused",{postId:Number(post.id),reason:"daily_neuron_quota_exhausted"});
+    } else {
+      try {
+        const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
+        if(generated?.bytes) {
+          const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
+          const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
+          await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent),mime,filename);
+          log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota});
+          return true;
+        }
+      } catch(error) {
+        const message=String(error.message||error).slice(0,200);
+        if(/daily free allocation of [\d,]+ neurons/i.test(message)) {
+          try {await setRuntime(quotaKey,"1");} catch {}
+          log("cloudflare_news_image_quota_exhausted",{postId:Number(post.id),date:new Date().toISOString().slice(0,10)});
+        } else {
+          log("cloudflare_news_image_failed",{postId:Number(post.id),error:message});
+        }
       }
-    } catch(error) {
-      log("cloudflare_news_image_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
     }
   } else {
     log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
