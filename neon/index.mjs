@@ -864,7 +864,10 @@ async function apiStatus(request) {
   for (const row of rows) counts[row.status]=Number(row.count);
   const configRow=await getConfig(),secrets=decryptSecrets(configRow.encrypted_secrets),creds=getCredentials(secrets);
   const openRouterQuota=await getQuota("openrouter"),kyruneQuota=await getQuota("kyrune");
+  const imageQuota=await getRuntime("cloudflare_images_daily_"+new Date().toISOString().slice(0,10));
   return json({authenticated:true,database:true,botToken:Boolean(creds.botToken),openRouterKey:Boolean(creds.openRouterKey),
+    cloudflareConfigured:Boolean(creds.cloudflareApiToken&&creds.cloudflareAccountId),
+    cloudflareImagesUsed:Number(imageQuota)||0,cloudflareImagesLimit:CLOUDFLARE_IMAGE_DAILY_LIMIT,
     model:configRow.public_config?.model||DEFAULT_MODEL,channel:configRow.public_config?.target_channel||"",posts:counts,
     aiRequests:openRouterQuota.used+kyruneQuota.used,aiLimit:DAILY_AI_LIMIT,
     openRouterRequests:openRouterQuota.used,kyruneRequests:kyruneQuota.used,
@@ -937,6 +940,27 @@ async function handle(request) {
   if (path==="/api/config"&&request.method==="GET") {
     if (!sessionValid(request)) return json({error:"Требуется вход"},401);
     const row=await getConfig();return json(row.public_config||{});
+  }
+  if (path==="/api/cloudflare-settings"&&request.method==="GET") {
+    if (!sessionValid(request)) return json({error:"Требуется вход"},401);
+    const row=await getConfig(),credentials=getCredentials(decryptSecrets(row.encrypted_secrets));
+    return json({configured:Boolean(credentials.cloudflareApiToken&&credentials.cloudflareAccountId)});
+  }
+  if (path==="/api/cloudflare-settings"&&request.method==="POST") {
+    if (!sessionValid(request)) return json({error:"Требуется вход"},401);
+    const body=await requestBody(request),row=await getConfig(),secrets=decryptSecrets(row.encrypted_secrets);
+    const apiToken=typeof body.api_token==="string"?body.api_token.trim():"";
+    const accountId=typeof body.account_id==="string"?body.account_id.trim():"";
+    if(apiToken&&!/^[A-Za-z0-9_=-]{20,512}$/.test(apiToken))
+      return json({error:"Проверь Cloudflare API Token: формат выглядит некорректным."},400);
+    if(accountId&&!/^[a-f0-9]{32}$/i.test(accountId))
+      return json({error:"Cloudflare Account ID должен состоять из 32 шестнадцатеричных символов."},400);
+    if(apiToken) secrets.cloudflare_api_token=apiToken;
+    if(accountId) secrets.cloudflare_account_id=accountId;
+    if(!secrets.cloudflare_api_token||!secrets.cloudflare_account_id)
+      return json({error:"Для включения изображений нужны и Cloudflare API Token, и Account ID."},400);
+    await query("UPDATE public.news_app_config SET encrypted_secrets=$1,updated_at=now() WHERE id=true",[encryptSecrets(secrets)]);
+    return json({ok:true,configured:true});
   }
   if (path==="/api/config"&&request.method==="POST") {
     if (!sessionValid(request)) return json({error:"Требуется вход"},401);
