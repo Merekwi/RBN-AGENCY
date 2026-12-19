@@ -1388,7 +1388,7 @@ async function findOpenverseNewsPhoto(post) {
         if(retryAfter) {
           const seconds=Number(retryAfter);
           const parsed=Number.isFinite(seconds)?seconds*1000:Date.parse(retryAfter)-Date.now();
-          if(Number.isFinite(parsed)&&parsed>0) delayMs=Math.min(60*60*1000,Math.max(60*1000,parsed));
+          if(Number.isFinite(parsed)&&parsed>0) delayMs=Math.min(24*60*60*1000,Math.max(60*1000,parsed));
         }
         const until=Date.now()+delayMs;
         try {await setRuntime(cooldownKey,String(until));} catch {}
