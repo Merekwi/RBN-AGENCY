@@ -892,10 +892,16 @@ async function pinTelegramMessage(botToken,chatId,messageId) {
 async function unpinTelegramMessage(botToken,chatId,messageId) {
   return telegramMethod(botToken,"unpinChatMessage",{chat_id:chatId,message_id:Number(messageId)});
 }
+function isTelegraphPageUrl(value) {
+  try {
+    const host=new URL(String(value||"")).hostname.toLowerCase();
+    return host==="telegra.ph"||host.endsWith(".telegra.ph")||host==="graph.org"||host.endsWith(".graph.org");
+  } catch { return false; }
+}
 function formatNews(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const evidence=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
-  const link=htmlEscape(post.url||"");
+  const link=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
     const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,220));
   const why=String(post.why_it_matters||"").trim();
@@ -908,7 +914,7 @@ function formatNews(post,urgent=false) {
 }
 function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
-  const link=htmlEscape(post.url||"");
+  const link=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
     const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
   const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
@@ -1386,7 +1392,7 @@ function formatDailyRoundup(posts,dateKey) {
     lines.push("");
     lines.push("<b>"+(i+1)+". "+headline+"</b>");
     if(summary) lines.push(summary);
-    if(post.url) lines.push("<a href='"+htmlEscape(post.url)+"'>"+htmlEscape(post.source_title||post.source||"Источник")+"</a>");
+    if(post.url&&!isTelegraphPageUrl(post.url)) lines.push("<a href='"+htmlEscape(post.url)+"'>"+htmlEscape(post.source_title||post.source||"Источник")+"</a>");
   }
   lines.push("");
   lines.push("<i>Редакционная сводка по публикациям отслеживаемых источников. Заявления сторон обозначены как заявления; наличие нескольких публикаций само по себе не означает независимое подтверждение.</i>");
