@@ -191,12 +191,12 @@ function parseRiaRss(xml) {
 async function fetchSource(username, afterId = 0) {
   const gathered = new Map();
   let before = null;
-  const maxPages = 16;
+  const maxPages = 6;
   for (let page = 0; page < maxPages; page++) {
     const url = "https://t.me/s/" + encodeURIComponent(username) + (before ? "?before=" + encodeURIComponent(before) : "");
     const response = await fetch(url, {
       headers: { "user-agent": "Mozilla/5.0 (compatible; RBNAgency/2.0)" },
-      signal: AbortSignal.timeout(15000)
+      signal: AbortSignal.timeout(10000)
     });
     if (!response.ok) throw new Error("Telegram HTTP " + response.status);
     const html = await response.text();
@@ -205,7 +205,7 @@ async function fetchSource(username, afterId = 0) {
       if (page === 0 && username === "rian_ru") {
         const rssResponse = await fetch("https://ria.ru/export/rss2/archive/index.xml", {
           headers: { "user-agent": "Mozilla/5.0 (compatible; RBNAgency/2.0)" },
-          signal: AbortSignal.timeout(15000)
+          signal: AbortSignal.timeout(10000)
         });
         if (!rssResponse.ok) throw new Error("Telegram preview empty; RIA RSS HTTP " + rssResponse.status);
         const fallback = parseRiaRss(await rssResponse.text());
@@ -331,6 +331,7 @@ async function analyzeBatch(apiKey,config) {
   ],9000);
   const result=extractJson(content);
   if (!Array.isArray(result.items)) throw new Error("AI response has no items array");
+  // Count every outbound model request, including malformed or timed-out replies.
   await setQuota(quota.key,quota.used+1);
   await setRuntime("last_ai_request_at",new Date().toISOString());
   let analyzed=0;
@@ -515,7 +516,7 @@ async function runPublicationTick() {
   }
 }
 async function acquireLock() {
-  const rows=await query("UPDATE public.news_worker_lock SET locked_until=now()+interval '12 minutes' WHERE id=true AND locked_until<now() RETURNING id");
+  const rows=await query("UPDATE public.news_worker_lock SET locked_until=now()+interval '3 minutes' WHERE id=true AND locked_until<now() RETURNING id");
   return rows.length>0;
 }
 async function releaseLock() { await query("UPDATE public.news_worker_lock SET locked_until='-infinity' WHERE id=true"); }
@@ -545,30 +546,79 @@ async function runTick() {
     return result;
   } finally { await releaseLock(); }
 }
+async function acquireAiLock() {
+  const rows=await query("UPDATE public.news_ai_worker_lock SET locked_until=now()+interval '4 minutes' WHERE id=true AND locked_until<now() RETURNING id");
+  return rows.length>0;
+}
+async function releaseAiLock() {
+  await query("UPDATE public.news_ai_worker_lock SET locked_until='-infinity' WHERE id=true");
+}
+async function runCollectionTick() {
+  const lockAcquired=await acquireLock();
+  if (!lockAcquired) {
+    log("collector_lock_skipped");
+    return {skipped:"collector_locked"};
+  }
+  try {
+    const row=await getConfig(),config=row.public_config||{};
+    const sources=Array.isArray(config.sources)?config.sources:[];
+    if (!sources.length) return {ok:true,checked:0,reason:"no_sources"};
+    const cursorRaw=await getRuntime("source_collection_cursor");
+    const cursor=((Number(cursorRaw)||0)%sources.length+sources.length)%sources.length;
+    const source=String(sources[cursor]).replace(/^@/,"").trim();
+    const collection=await collectSources({...config,sources:[source]});
+    const nextCursor=(cursor+1)%sources.length;
+    await setRuntime("source_collection_cursor",String(nextCursor));
+    const result={ok:true,source,collection,nextSource:sources[nextCursor]};
+    log("collector_tick_complete",result);
+    return result;
+  } finally {
+    await releaseLock();
+  }
+}
 async function runAiBacklogTick() {
   const before=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
   const remainingBefore=Number(before[0]?.count||0);
   if (!remainingBefore) {
-    log("ai_boost_queue_empty");
+    log("ai_worker_queue_empty");
     return {ok:true,complete:true,remaining:0};
   }
-  const lockAcquired=await acquireLock();
+  const quota=await getQuota();
+  if (quota.used>=DAILY_AI_LIMIT) {
+    log("ai_quota_reached",{used:quota.used,limit:DAILY_AI_LIMIT,remaining:remainingBefore});
+    return {ok:true,waitingForDailyReset:true,remaining:remainingBefore,quota:quota.used};
+  }
+  // Release today's free quota gradually. If earlier slots were unused, catch up now.
+  const now=Date.now();
+  const dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
+  const allowedByNow=Math.min(DAILY_AI_LIMIT,Math.floor((now-dayStart)/86400000*DAILY_AI_LIMIT)+1);
+  if (quota.used>=allowedByNow) {
+    const nextEligibleAt=new Date(dayStart+(quota.used/DAILY_AI_LIMIT)*86400000).toISOString();
+    log("ai_quota_pacing_wait",{used:quota.used,allowedByNow,remaining:remainingBefore,nextEligibleAt});
+    return {ok:true,pacing:true,remaining:remainingBefore,quota:quota.used,nextEligibleAt};
+  }
+  const lockAcquired=await acquireAiLock();
   if (!lockAcquired) {
-    log("ai_boost_lock_skipped",{remaining:remainingBefore});
-    return {skipped:"worker_locked",remaining:remainingBefore};
+    log("ai_worker_lock_skipped",{remaining:remainingBefore});
+    return {skipped:"ai_worker_locked",remaining:remainingBefore};
   }
   try {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
     if (!credentials.openRouterKey) throw new Error("OpenRouter key is missing");
     const ai=await analyzeBatch(credentials.openRouterKey,config);
+    const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel):0;
     const scheduledAssigned=await scheduleQueuedPosts();
     const after=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
     const remaining=Number(after[0]?.count||0);
-    const result={ok:true,ai,scheduledAssigned,remaining,complete:remaining===0};
-    log("ai_boost_tick_complete",result);
+    const result={ok:true,ai,urgentPublished,scheduledAssigned,remaining,complete:remaining===0};
+    log("ai_worker_tick_complete",result);
     return result;
+  } catch(error) {
+    const message=String(error.message||error).slice(0,300);
+    log("ai_worker_tick_failed",{error:message});
+    return {ok:false,error:message,remaining:remainingBefore};
   } finally {
-    await releaseLock();
+    await releaseAiLock();
   }
 }
 async function diagnostic() {
@@ -661,9 +711,11 @@ async function handle(request) {
       const token=await internalRouteToken();
       const result=token && path==="/internal/publish/"+token
         ? await runPublicationTick()
-        : token && path==="/internal/ai-boost/"+token
-          ? await runAiBacklogTick()
-          : await runTick();
+        : token && path==="/internal/collect/"+token
+          ? await runCollectionTick()
+          : token && path==="/internal/ai-boost/"+token
+            ? await runAiBacklogTick()
+            : await runTick();
       return json({ok:true,invocationId:neonInvocationId,result});
     } catch (error) {
       log("trigger_tick_failed",{path:loggedPath,error:String(error.message||error).slice(0,300)});
@@ -717,8 +769,9 @@ async function handle(request) {
   const diagnosticMatch = Boolean(routeToken && path==="/internal/diagnostic/"+routeToken);
   const tickMatch = Boolean(routeToken && path==="/internal/tick/"+routeToken);
   const publishMatch = Boolean(routeToken && path==="/internal/publish/"+routeToken);
+  const collectMatch = Boolean(routeToken && path==="/internal/collect/"+routeToken);
   const aiBoostMatch = Boolean(routeToken && path==="/internal/ai-boost/"+routeToken);
-  if (path.startsWith("/internal/")) log("internal_route_probe",{method:request.method,tokenAvailable:Boolean(routeToken),diagnosticMatch,tickMatch,publishMatch,aiBoostMatch,pathLength:path.length});
+  if (path.startsWith("/internal/")) log("internal_route_probe",{method:request.method,tokenAvailable:Boolean(routeToken),diagnosticMatch,tickMatch,publishMatch,collectMatch,aiBoostMatch,pathLength:path.length});
   if (internalMethod && diagnosticMatch) {
     try {return json(await diagnostic());}
     catch(error){log("diagnostic_failed",{error:String(error.message||error).slice(0,240)});return json({ok:false,error:String(error.message||error).slice(0,240)},500);}
@@ -731,6 +784,10 @@ async function handle(request) {
   if (internalMethod && publishMatch) {
     try {return json(await runPublicationTick());}
     catch(error){log("publication_tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
+  }
+  if (internalMethod && collectMatch) {
+    try {return json(await runCollectionTick());}
+    catch(error){log("collector_tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
   }
   if (internalMethod && aiBoostMatch) {
     try {return json(await runAiBacklogTick());}
