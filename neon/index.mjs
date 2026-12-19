@@ -611,6 +611,7 @@ function storyTokenSet(value) {
   }
   if(/поезд|железнодорож|train|railway/i.test(text)&&/пожар|возгоран|загорел|fire/i.test(text)&&/герман|фрг|germany/i.test(text)&&/\\b400\\b/.test(text))result.add("germany_train_fire_400");
   if(/хусит|houthis/i.test(text)&&/сауд|saudi/i.test(text)&&/электростан|power\\s+station/i.test(text))result.add("houthis_saudi_powerplants");
+  if(/белгород|belgorod/i.test(text)&&/погиб|убит|killed/i.test(text)&&/(?:fpv|бпла|дрон|drone)/i.test(text)&&/автомобил|машин|car/i.test(text))result.add("belgorod_fpvd_car_fatality");
   if(/франц|france/i.test(text)&&/протест|демонстрац|манифест|protest|demonstration/i.test(text)&&/рост.{0,12}цен|стоимост.{0,16}жизн|cost of living|prices?/i.test(text))result.add("france_cost_of_living_protests");
   return result;
 }
@@ -660,7 +661,7 @@ function findDuplicateStory(post,candidates) {
     const otherCombined=otherTitle+" "+otherBody+" "+String(candidate.regions||"");
     const otherTokens=storyTokenSet(otherCombined),otherLocations=storyLocationSet(candidate.regions||otherCombined),otherOutcome=storyOutcome(otherCombined);
     const shared=storyOverlap(tokens,otherTokens);
-    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","france_cost_of_living_protests"];
+    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","france_cost_of_living_protests","belgorod_fpvd_car_fatality"];
     if(specialTags.some(tag=>shared.shared.includes(tag)))return {id:candidate.id,score:100,reason:"same_specific_event"};
     if(locations.size&&otherLocations.size&&!locations.has([...otherLocations][0])&&![...locations].some(x=>otherLocations.has(x)))continue;
     if((outcome==="fatal_only"&&otherOutcome==="injury_only")||(outcome==="injury_only"&&otherOutcome==="fatal_only"))continue;
@@ -1117,7 +1118,7 @@ async function findWikimediaNewsPhoto(post) {
   const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","czech","republic"]);
   const events=[...new Set(translated.filter(token=>eventTerms.has(token)))],place=translated.find(token=>placeTerms.has(token))||null;
   const concepts=translated.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token));
-  const identity=[...new Set([...headline,...topical,...context])].filter(token=>!COMMONS_STOPWORDS.has(token)).slice(0,4);
+  const identity=[...new Set(sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[])].map(token=>token.toLowerCase()).filter(token=>!COMMONS_STOPWORDS.has(token)).slice(0,4);
   const plans=[],addPlan=values=>{const plan=[...new Set(values.filter(Boolean))];if(plan.length)plans.push(plan);};
   if(place)for(const event of events.slice(0,4))addPlan([event,place]);
   if(events.length>1)addPlan(events.slice(0,2));
