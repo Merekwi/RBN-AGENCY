@@ -447,17 +447,37 @@ async function kyrunePoolChat(messages,model="kyrune-mini-1.0-free") {
   return content;
 }
 
+function parseAiJson(value) {
+  const source=String(value||"");
+  try { return JSON.parse(source); }
+  catch(firstError) {
+    const slash=String.fromCharCode(92),validEscapes='"'+slash+'/bfnrtu';
+    let repaired="",inString=false,escaped=false;
+    for(const ch of source) {
+      if(!inString) { if(ch==='"') inString=true; repaired+=ch; continue; }
+      if(escaped) {
+        if(!validEscapes.includes(ch)) repaired+=slash;
+        repaired+=ch; escaped=false; continue;
+      }
+      if(ch===slash) { repaired+=ch; escaped=true; continue; }
+      if(ch==='"') inString=false;
+      repaired+=ch;
+    }
+    if(repaired===source) throw firstError;
+    return JSON.parse(repaired);
+  }
+}
 function extractJson(content) {
   const fence=String.fromCharCode(96).repeat(3);
   const text=String(content||"").replace(new RegExp("^"+fence+"(?:json)?","i"),"").replace(new RegExp(fence+"$"),"").trim();
   const objectStart=text.indexOf("{"),objectEnd=text.lastIndexOf("}");
   if(objectStart>=0&&objectEnd>objectStart) {
-    const parsed=JSON.parse(text.slice(objectStart,objectEnd+1));
+    const parsed=parseAiJson(text.slice(objectStart,objectEnd+1));
     if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed)) return parsed;
   }
   const arrayStart=text.indexOf("["),arrayEnd=text.lastIndexOf("]");
   if(arrayStart>=0&&arrayEnd>arrayStart) {
-    const parsed=JSON.parse(text.slice(arrayStart,arrayEnd+1));
+    const parsed=parseAiJson(text.slice(arrayStart,arrayEnd+1));
     if(Array.isArray(parsed)) return {items:parsed};
   }
   throw new Error("AI response did not contain a valid JSON object or items array");
@@ -559,8 +579,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     await setQuota(quota.key,quota.used+2);
     const retryMessages=[
       ...messages,
-      {role:"assistant",content:String(content||"").slice(0,1800)},
-      {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь ответ. Верни только один валидный JSON-объект вида {\"items\":[{"id":123,"is_news":true,"importance":5,"urgency":"normal","topic":"...","regions":[],"headline":"...","summary":"...","why_it_matters":"","certainty":"medium","claims":"...","uncertainties":"...","corroborating_sources":1,"duplicate_of":null,"should_publish":true}]}. В массиве обязательно должен быть ровно один результат для каждого входного id. Сохрани исходные id, не добавляй Markdown, пояснений и текста до или после JSON."}
+      {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь его. Верни только один валидный JSON-объект с единственным верхнеуровневым ключом items и массивом объектов. Для каждого входного id верни ровно один объект со всеми полями схемы: id, is_news, importance, urgency, topic, regions, headline, summary, why_it_matters, certainty, claims, uncertainties, corroborating_sources, duplicate_of, should_publish. Не пропускай id. Только JSON, без Markdown, пояснений и текста до или после него."}
     ];
     const retryContent=await kyrunePoolChat(retryMessages,model);
     result=normalizeAiResult(retryContent,safePosts);
