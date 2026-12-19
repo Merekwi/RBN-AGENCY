@@ -898,32 +898,38 @@ function isTelegraphPageUrl(value) {
     return host==="telegra.ph"||host.endsWith(".telegra.ph")||host==="graph.org"||host.endsWith(".graph.org");
   } catch { return false; }
 }
-function formatNews(post,urgent=false) {
+function formatEditorialArticle(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
-  const evidence=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
-  const link=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
-  const sourceMarkup=link?"<a href='"+link+"'>"+source+"</a>":source;
-  const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-  const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,220));
-  const why=String(post.why_it_matters||"").trim();
-  return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
-    "\n\n<b>"+headline+"</b>"+
-    "\n\n"+summary+
-    (why?"\n\n<i>"+htmlEscape(why.slice(0,180))+"</i>":"")+
-    "\n\n↗ "+sourceMarkup+" · "+evidence+
-    "\n\n<i>RBN Agency</i>";
+  const sourceUrl=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
+  const sourceMarkup=sourceUrl?"<a href='"+sourceUrl+"'>"+source+"</a>":source;
+  const headline=htmlEscape(String(post.headline||"Новость").replace(/\s+/g," ").trim().slice(0,165));
+  const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,285));
+  const context=htmlEscape(String(post.why_it_matters||"").replace(/\s+/g," ").trim().slice(0,155));
+  const topic=String(post.topic||"").trim();
+  const region=String(post.regions||"").replace(/\s+/g," ").trim().slice(0,90);
+  const label=topic?htmlEscape(topic.toLocaleUpperCase("ru-RU")):"МЕЖДУНАРОДНАЯ ПОВЕСТКА";
+  const evidence=Number(post.corroborating_sources)>1
+    ? "сопоставлено сообщений: "+Number(post.corroborating_sources)
+    : "один источник";
+  const lines=[
+    urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b> · <i>"+label+"</i>",
+    "<b>"+headline+"</b>",
+    summary,
+    context?"💡 <i>"+context+"</i>":"",
+    region?"📍 "+htmlEscape(region):"",
+    "━━━━━━━━━━━━━━",
+    "Источник: "+sourceMarkup+" · "+evidence,
+    "<i>RBN Agency</i>"
+  ];
+  return lines.filter(Boolean).join("\n\n");
+}
+function formatNews(post,urgent=false) {
+  return formatEditorialArticle(post,urgent);
 }
 function formatPhotoCaption(post,urgent=false) {
-  const source=htmlEscape(post.source_title||post.source||"Источник");
-  const link=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
-  const sourceMarkup=link?"<a href='"+link+"'>"+source+"</a>":source;
-  const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-  const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
-  const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
-  return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
-    "\n\n<b>"+headline+"</b>\n\n"+summary+
-    "\n\n↗ "+sourceMarkup+" · "+check;
+  return formatEditorialArticle(post,urgent).slice(0,990);
 }
+
 
 function detectPhotoMime(bytes,header="") {
   if(!(bytes instanceof Uint8Array)||bytes.length<8000) return null;
@@ -1185,158 +1191,196 @@ function commonsSemanticTokens(value) {
   const rules=[
     [/лжемед|фальшив.*мед|поддельн.*скор|мошен|аферш|обман/,"fraud scam fake ambulance paramedic emergency medical services"],
     [/врач|медик|медици|здравоохран|скорая|фельдшер|больниц|пациент|клиник/,"ambulance paramedic doctor hospital medical emergency services healthcare"],
-    [/гололед|ледян|снег|мороз|метел|погод|синоптик/,"ice winter snow weather road"],
-    [/пожар|возгоран|горел|дым/,"fire smoke building firefighters"],
-    [/дтп|авари|столкнов|сбил|наезд|поезд|железнодорож|самолет|авиац/,"traffic accident railway train airplane crash"],
+    [/вакцин|эпидем|вирус|грипп|ковид|инфекц|заболеван/,"public health vaccine disease hospital"],
+    [/гололед|ледян|снег|мороз|метел|погод|синоптик/,"ice winter snow weather road freezing"],
+    [/наводнен|ливен|ураган|шторм|тайфун|смерч|землетряс|цунами|лавин|снежн.*бур/,"flood storm hurricane earthquake tsunami avalanche"],
+    [/пожар|возгоран|горел|дым|лесн.*пожар/,"fire wildfire smoke building firefighters"],
+    [/дтп|авари|столкнов|сбил|наезд|поезд|железнодорож|самолет|авиац|метро|аэропорт|паром|корабл|судно/,"traffic accident railway train airplane airport metro ship ferry"],
     [/дрон|бпла|беспилот|квадрокоптер/,"drone unmanned aircraft"],
-    [/взрыв|обстрел|удар|ракет|атак|бомбард|войн|военн/,"military conflict missile strike"],
-    [/протест|митинг|демонстрац|забастов/,"protest demonstration"],
-    [/выбор|президент|парламент|депутат|министр|правительств|политик/,"election parliament government"],
+    [/взрыв|обстрел|удар|ракет|атак|бомбард|войн|военн|фронт|боев/,"military conflict missile strike army"],
+    [/протест|митинг|демонстрац|забастов/,"protest demonstration crowd strike"],
+    [/выбор|голосован|избирател/,"election ballot voting campaign"],
+    [/саммит|переговор|дипломат|встреч.*лидер|внешн.*политик/,"summit diplomacy leaders meeting foreign policy"],
+    [/санкц|пошлин|тариф|торгов.*огранич/,"economic sanctions trade tariffs"],
+    [/закон|законопроект|реформ|регуляц|постановлен|указ|запрет|разрешен/,"law legislation policy reform regulation"],
+    [/премьер|министр|президент|губернатор|чиновник|правительств|кабинет министров/,"president prime minister minister government official parliament"],
+    [/парт|оппозици|коалиц|парламент|депутат/,"political party parliament opposition"],
     [/суд|обвин|прокурат|следств|приговор|арест|полици|подозреваем/,"court trial judge police arrest crime"],
     [/краж|грабеж|убийств|мошеннич|преступлен|уголовн|криминал/,"crime police investigation"],
-    [/хакер|троян|вирус|уязвим|кибер|сбой|мессенджер|приложен/,"cybersecurity computer smartphone"],
-    [/футбол|хоккей|баскетбол|теннис|матч|спорт|гол|клуб|команд/,"football soccer hockey sport match"],
-    [/школ|университет|студент|ученик|образован/,"school university students education"],
+    [/хакер|троян|вирус|уязвим|кибер|сбой|мессенджер|приложен|утечк.*данных/,"cybersecurity hacker data breach computer smartphone"],
+    [/искусственн.*интеллект|нейросет|машинн.*обучен|ии\b|ai\b/,"artificial intelligence AI machine learning computer"],
+    [/футбол|хоккей|баскетбол|теннис|матч|спорт|гол|клуб|команд|турнир|чемпионат/,"football soccer hockey basketball tennis sport stadium tournament"],
+    [/школ|университет|студент|ученик|образован|экзамен/,"school university students education classroom"],
     [/строитель|здан|дом|недвижим|архитектур|инфраструктур/,"building construction architecture infrastructure"],
-    [/экономик|банк|бирж|акци|рубл|евро|доллар|инфляц|рынок/,"economy bank stock exchange currency market"],
+    [/экономик|банк|бирж|акци|рубл|евро|доллар|инфляц|рынок|компани|сделк|прибыл|убыток|бюджет/,"economy bank stock exchange finance business company market"],
+    [/электроэнерг|электричеств|энергет|нефт|газ|уголь|атомн.*станц|электростанц/,"energy power plant oil gas nuclear energy electricity"],
+    [/актер|певиц|певец|музыкант|концерт|фильм|кино|сериал|преми|выставк/,"actor singer musician concert film cinema exhibition"],
+    [/миграц|беженц|границ|визов|гражданств/,"migration refugees border immigration passport"],
     [/москв/,"Moscow"],[/петербург|санкт.?петербург/,"Saint Petersburg"],[/брянск/,"Bryansk"],[/запорож/,"Zaporizhzhia"],
-    [/париж/,"Paris"],[/берлин/,"Berlin"],[/франц/,"France"],[/герман|фрг|немец/,"Germany"],[/чех/,"Czech Republic"],
-    [/эстон/,"Estonia"],[/украин/,"Ukraine"],[/росси/,"Russia"],[/америк|сша|соединенн.?штат/,"United States"],
-    [/израил/,"Israel"],[/иран/,"Iran"],[/китай|пекин/,"China Beijing"],[/турци|стамбул/,"Turkey Istanbul"]
+    [/париж/,"Paris"],[/берлин/,"Berlin"],[/франц/,"France"],[/герман|фрг|немец/,"Germany"],
+    [/чех/,"Czech Republic"],[/эстон/,"Estonia"],[/украин/,"Ukraine"],[/росси/,"Russia"],
+    [/америк|сша|соединенн.?штат/,"United States"],[/израил/,"Israel"],[/иран/,"Iran"],
+    [/китай|пекин/,"China Beijing"],[/турци|стамбул/,"Turkey Istanbul"],[/япон|токио/,"Japan Tokyo"],
+    [/итал|рим|милан/,"Italy Rome Milan"],[/испан|мадрид|барселон/,"Spain Madrid Barcelona"],
+    [/британ|лондон|великобритан|англи/,"United Kingdom London"],[/индия|дели/,"India Delhi"],
+    [/египет|каир/,"Egypt Cairo"],[/саудов.*арав|эр.?рияд/,"Saudi Arabia Riyadh"],
+    [/оаэ|дубай|абу.?даби/,"United Arab Emirates Dubai"],[/канада|торонто|оттава/,"Canada Toronto Ottawa"],
+    [/бразил|сан.?паулу/,"Brazil Sao Paulo"],[/австрал|сидней/,"Australia Sydney"]
   ];
   const out=[];
-  for(const [pattern,terms] of rules)if(pattern.test(text))for(const token of terms.split(" "))if(!out.includes(token.toLowerCase()))out.push(token.toLowerCase());
+  for(const [pattern,terms] of rules) if(pattern.test(text)) {
+    for(const token of terms.split(" ")) if(!out.includes(token.toLowerCase())) out.push(token.toLowerCase());
+  }
   return out;
 }
-
-function imageCandidateScore(post,page,metadata) {
-  const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",8),...commonsSemanticTokens(post.headline||"")])].slice(0,14);
+function transliterateImageText(value) {
+  const map={а:"a",б:"b",в:"v",г:"g",д:"d",е:"e",ё:"yo",ж:"zh",з:"z",и:"i",й:"y",к:"k",л:"l",м:"m",н:"n",о:"o",п:"p",р:"r",с:"s",т:"t",у:"u",ф:"f",х:"kh",ц:"ts",ч:"ch",ш:"sh",щ:"shch",ъ:"",ы:"y",ь:"",э:"e",ю:"yu",я:"ya"};
+  return String(value||"").toLowerCase().replace(/[а-яё]/g,letter=>map[letter]??letter).replace(/[^a-z0-9 -]/g," ").replace(/\s+/g," ").trim();
+}
+function buildExpandedImageQueries(post,limit=6) {
+  const headline=String(post.headline||"");
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
-  const topicTokens=[...new Set([...imageSearchTokens(topicText,8),...commonsSemanticTokens(topicText)])].slice(0,12);
+  const sourceText=headline+" "+topicText+" "+String(post.summary||post.text||"");
+  const semantic=commonsSemanticTokens(sourceText);
+  const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration"]);
+  const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","japan","tokyo","italy","rome","milan","spain","madrid","barcelona","kingdom","london","india","delhi","egypt","cairo","saudi","arabia","riyadh","emirates","dubai","canada","toronto","ottawa","brazil","australia","sydney"]);
+  const events=[...new Set(semantic.filter(token=>eventTerms.has(token)))];
+  const places=[...new Set(semantic.filter(token=>placeTerms.has(token)))];
+  const concepts=semantic.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token));
+  const capitalized=[...new Set((headline.match(/[А-ЯЁ][а-яё-]{2,}/g)||[]).map(x=>transliterateImageText(x)))].filter(x=>x.length>2).slice(1,4);
+  const latinNames=[...new Set((sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[]).map(x=>x.toLowerCase()))].filter(x=>!COMMONS_STOPWORDS.has(x)).slice(0,4);
+  const transliteratedHeadline=transliterateImageText(headline).split(" ").filter(x=>x.length>3&&!COMMONS_STOPWORDS.has(x)).slice(0,5).join(" ");
+  const queries=[];
+  const add=parts=>{
+    const value=parts.filter(Boolean).join(" ").replace(/\s+/g," ").trim();
+    if(value&&value.length>=4&&!queries.includes(value)) queries.push(value);
+  };
+  if(events.length&&places.length) add([events[0],places[0]]);
+  if(events.length>1&&places.length) add([events[1],places[0]]);
+  if(events.length&&concepts.length) add([events[0],concepts[0],places[0]]);
+  if(events.length>1) add(events.slice(0,3));
+  if(capitalized.length&&events.length) add([capitalized[0],events[0],places[0]]);
+  if(latinNames.length&&events.length) add([latinNames.slice(0,2).join(" "),events[0],places[0]]);
+  if(latinNames.length>1) add(latinNames.slice(0,3));
+  if(places.length&&concepts.length) add([concepts[0],places[0]]);
+  if(transliteratedHeadline) add([transliteratedHeadline,places[0]]);
+  if(!queries.length) add(imageSearchTokens(sourceText,7));
+  if(queries.length<3) add([...imageSearchTokens(headline,5),...imageSearchTokens(topicText,3)]);
+  return queries.slice(0,limit);
+}
+function imageCandidateScore(post,page,metadata) {
+  const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",10),...commonsSemanticTokens(post.headline||"")])].slice(0,18);
+  const topicText=String(post.topic||"")+" "+String(post.regions||"");
+  const topicTokens=[...new Set([...imageSearchTokens(topicText,10),...commonsSemanticTokens(topicText)])].slice(0,16);
   const contextText=String(post.summary||post.text||"");
-  const contextTokens=[...new Set([...imageSearchTokens(contextText,12),...commonsSemanticTokens(contextText)])].slice(0,14);
-  const core=[...new Set([...headlineTokens,...topicTokens,...contextTokens])].slice(0,20);
+  const contextTokens=[...new Set([...imageSearchTokens(contextText,14),...commonsSemanticTokens(contextText)])].slice(0,18);
+  const core=[...new Set([...headlineTokens,...topicTokens,...contextTokens])].slice(0,28);
   if(core.length<2) return null;
   const description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const title=String(page.title||"").replace(/^File:/i,"");
   const metaText=title+" "+description+" "+categories;
-  const candidateTokens=new Set(imageSearchTokens(metaText,120));
+  const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
   const matched=core.filter(token=>candidateTokens.has(token));
   const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
   const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(String(post.topic||"")+" "+String(post.headline||""));
   if(matched.length<2) return null;
-  if(headlineTokens.length>=3&&headlineMatched.length<1) return null;
-  if(sensitive&&headlineMatched.length<2) return null;
-  const coverage=matched.length/Math.min(core.length,7);
-  if(coverage<0.28) return null;
-  return {score:matched.length*3+headlineMatched.length*3+Math.round(coverage*10),title,description};
+  if(headlineTokens.length>=2&&headlineMatched.length<1) return null;
+  if(sensitive&&headlineMatched.length<1) return null;
+  const coverage=matched.length/Math.min(core.length,8);
+  if(coverage<0.22) return null;
+  const score=matched.length*3+headlineMatched.length*5+Math.round(coverage*14);
+  return {score,title,description};
 }
 async function findWikimediaNewsPhoto(post) {
-  const headline=imageSearchTokens(post.headline||"",10),topical=imageSearchTokens(String(post.topic||"")+" "+String(post.regions||""),6),context=imageSearchTokens(post.summary||post.text||"",5);
-  const sourceText=String(post.headline||"")+" "+String(post.topic||"")+" "+String(post.regions||"")+" "+String(post.summary||"");
-  const translated=commonsSemanticTokens(sourceText);
-  const eventTerms=new Set(["ice","fire","firefighters","traffic","accident","train","railway","airplane","drone","military","protest","election","parliament","government","cybersecurity","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","medical","ambulance","paramedic","doctor","hospital","police","court","crime","fraud","scam","construction","school","university","economy","bank"]);
-  const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","czech","republic"]);
-  const events=[...new Set(translated.filter(token=>eventTerms.has(token)))],place=translated.find(token=>placeTerms.has(token))||null;
-  const concepts=translated.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token));
-  const identity=[...new Set(sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[])].map(token=>token.toLowerCase()).filter(token=>!COMMONS_STOPWORDS.has(token)).slice(0,4);
-  const plans=[],addPlan=values=>{const plan=[...new Set(values.filter(Boolean))];if(plan.length)plans.push(plan);};
-  if(place)for(const event of events.slice(0,4))addPlan([event,place]);
-  if(events.length>1)addPlan(events.slice(0,2));
-  if(place&&concepts.length)addPlan([concepts[0],place]);
-  if(events.length&&concepts.length)addPlan([events[0],concepts[0]]);
-  if(events.length)addPlan([events[0]]);
-  if(place&&identity.length)addPlan([place,identity[0]]);
-  if(identity.length>=2)addPlan(identity.slice(0,2));
-  const uniquePlans=[];
-  for(const plan of plans){const normalized=[...new Set(plan)].filter(Boolean),key=normalized.join(" ");if(normalized.length&&!uniquePlans.some(item=>item.join(" ")===key))uniquePlans.push(normalized);}
-  if(!uniquePlans.length)return null;
+  const queries=buildExpandedImageQueries(post,8);
+  if(!queries.length) return null;
   const uniquePages=new Map();
-  try{
-    const searches=await Promise.all(uniquePlans.slice(0,5).map(async plan=>{
-      const queryText=plan.join(" "),url=COMMONS_API+"?action=query&generator=search&gsrsearch="+encodeURIComponent(queryText)+"&gsrnamespace=6&gsrlimit=22&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1280&cllimit=12&format=json&formatversion=2";
-      const response=await fetch(url,{headers:{"user-agent":"RBNAgency/2.5 (news photo licensing and attribution)","accept":"application/json"},signal:AbortSignal.timeout(9000)});
-      if(!response.ok)throw new Error("Wikimedia Commons HTTP "+response.status);
-      const data=await response.json();return {pages:Array.isArray(data?.query?.pages)?data.query.pages:[]};
-    }));
-    for(const result of searches)for(const page of result.pages)uniquePages.set(page.pageid||page.title,page);
-    const candidates=[];
-    for(const page of uniquePages.values()){
-      const info=page?.imageinfo?.[0];if(!info)continue;
-      if(!["image/jpeg","image/png"].includes(String(info.mime||"").toLowerCase()))continue;
-      if(Number(info.width||0)<600||Number(info.height||0)<340)continue;
-      const metadata=info.extmetadata||{},license=commonsAllowedLicense(metadata);if(!license)continue;
-      const author=commonsField(metadata,"Artist")||commonsField(metadata,"Credit");if(license.requiresAttribution&&!author)continue;
-      const description=commonsField(metadata,"ImageDescription"),searchable=String(page.title||"")+" "+description;
-      if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(searchable))continue;
-      const imageUrl=String(info.thumburl||info.url||"");let parsedUrl;try{parsedUrl=new URL(imageUrl);}catch{continue;}
-      if(parsedUrl.protocol!=="https:"||parsedUrl.hostname!=="upload.wikimedia.org")continue;
-      const scored=imageCandidateScore(post,page,metadata);if(!scored)continue;
-      const captureDate=commonsCaptureDate(metadata),pageUrl=String(page.fullurl||page.canonicalurl||("https://commons.wikimedia.org/wiki/"+encodeURIComponent(String(page.title||"").replace(/ /g,"_"))));
-      candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score:scored.score,title:scored.title});
-    }
-    candidates.sort((a,b)=>b.score-a.score);const selected=candidates[0]||null;
-    if(selected)log("wikimedia_photo_selected",{postId:Number(post.id),title:selected.title,score:selected.score,license:selected.license,captureDate:selected.captureDate,queries:uniquePlans.map(x=>x.join(" "))});
-    else log("wikimedia_photo_not_found",{postId:Number(post.id),queries:uniquePlans.map(x=>x.join(" ")),candidateCount:uniquePages.size});
-    return selected;
-  }catch(error){log("wikimedia_photo_search_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180),queries:uniquePlans.map(x=>x.join(" "))});return null;}
-}
-
-
-async function findOpenverseNewsPhoto(post) {
-  const sourceText=String(post.headline||"")+" "+String(post.topic||"")+" "+String(post.regions||"")+" "+String(post.summary||post.text||"");
-  const translated=commonsSemanticTokens(sourceText);
-  const eventTerms=new Set(["ice","fire","firefighters","traffic","accident","train","railway","airplane","drone","military","protest","election","parliament","government","cybersecurity","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","medical","ambulance","paramedic","doctor","hospital","police","court","crime","fraud","scam","construction","school","university","economy","bank"]);
-  const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","czech","republic"]);
-  const events=[...new Set(translated.filter(token=>eventTerms.has(token)))];
-  const places=[...new Set(translated.filter(token=>placeTerms.has(token)))];
-  const identity=[...new Set(sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[])].map(token=>token.toLowerCase()).filter(token=>!COMMONS_STOPWORDS.has(token)).slice(0,4);
-  const queries=[];
-  const addQuery=value=>{const query=String(value||"").replace(/\s+/g," ").trim();if(query&&!queries.includes(query))queries.push(query);};
-  if(events.length&&places.length)addQuery(events[0]+" "+places[0]);
-  if(events.length>1&&places.length)addQuery(events[1]+" "+places[0]);
-  if(events.length)addQuery(events.slice(0,2).join(" "));
-  if(identity.length&&places.length)addQuery(identity.slice(0,2).join(" ")+" "+places[0]);
-  if(!queries.length&&translated.length)addQuery(translated.slice(0,4).join(" "));
-  const selectedQueries=queries.slice(0,3);
-  if(!selectedQueries.length)return null;
   try {
-    const searches=await Promise.all(selectedQueries.map(async queryText=>{
+    const searches=await Promise.all(queries.map(async queryText=>{
+      const url=COMMONS_API+"?action=query&generator=search&gsrsearch="+encodeURIComponent(queryText)+"&gsrnamespace=6&gsrlimit=30&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1600&cllimit=18&format=json&formatversion=2";
+      const response=await fetch(url,{headers:{"user-agent":"RBNAgency/2.7 (editorial news image discovery)","accept":"application/json"},signal:AbortSignal.timeout(11000)});
+      if(!response.ok) throw new Error("Wikimedia Commons HTTP "+response.status);
+      const data=await response.json();
+      return {query:queryText,pages:Array.isArray(data?.query?.pages)?data.query.pages:[]};
+    }));
+    for(const result of searches) for(const page of result.pages) uniquePages.set(page.pageid||page.title,page);
+    const candidates=[];
+    for(const page of uniquePages.values()) {
+      const info=page?.imageinfo?.[0];
+      if(!info||!["image/jpeg","image/png"].includes(String(info.mime||"").toLowerCase())) continue;
+      if(Number(info.width||0)<600||Number(info.height||0)<340) continue;
+      const metadata=info.extmetadata||{},license=commonsAllowedLicense(metadata);
+      if(!license) continue;
+      const author=commonsField(metadata,"Artist")||commonsField(metadata,"Credit");
+      if(license.requiresAttribution&&!author) continue;
+      const description=commonsField(metadata,"ImageDescription"),searchable=String(page.title||"")+" "+description;
+      if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner|coat of arms)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(searchable)) continue;
+      const imageUrl=String(info.thumburl||info.url||"");
+      let parsedUrl;
+      try { parsedUrl=new URL(imageUrl); } catch { continue; }
+      if(parsedUrl.protocol!=="https:"||parsedUrl.hostname!=="upload.wikimedia.org") continue;
+      const scored=imageCandidateScore(post,page,metadata);
+      if(!scored) continue;
+      const captureDate=commonsCaptureDate(metadata);
+      const pageUrl=String(page.fullurl||page.canonicalurl||("https://commons.wikimedia.org/wiki/"+encodeURIComponent(String(page.title||"").replace(/ /g,"_"))));
+      let score=scored.score;
+      if(captureDate&&post.posted_at) {
+        const ageDays=Math.abs(new Date(post.posted_at).getTime()-new Date(captureDate).getTime())/86400000;
+        if(ageDays<365) score+=5;
+        else if(ageDays>3650) score-=2;
+      }
+      candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score,title:scored.title});
+    }
+    candidates.sort((a,b)=>b.score-a.score);
+    const selected=candidates[0]||null;
+    if(selected) log("wikimedia_photo_selected",{postId:Number(post.id),title:selected.title,score:selected.score,license:selected.license,captureDate:selected.captureDate,queries});
+    else log("wikimedia_photo_not_found",{postId:Number(post.id),queries,candidateCount:uniquePages.size});
+    return selected;
+  } catch(error) {
+    log("wikimedia_photo_search_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180),queries});
+    return null;
+  }
+}
+async function findOpenverseNewsPhoto(post) {
+  const queries=buildExpandedImageQueries(post,5);
+  if(!queries.length) return null;
+  try {
+    const searches=await Promise.all(queries.map(async queryText=>{
       const params=new URLSearchParams({
         q:queryText,
         license:"cc0,by,by-sa,pdm",
         category:"photograph",
         size:"large",
         aspect_ratio:"wide",
-        page_size:"20",
+        mature:"false",
+        page_size:"30",
         page:"1"
       });
       const endpoint="https://api.openverse.org/v1/images/?"+params.toString();
       const response=await fetch(endpoint,{
-        headers:{"user-agent":"RBNAgency/2.6 (news image discovery)","accept":"application/json"},
-        signal:AbortSignal.timeout(10000)
+        headers:{"user-agent":"RBNAgency/2.7 (editorial news image discovery)","accept":"application/json"},
+        signal:AbortSignal.timeout(12000)
       });
-      if(!response.ok)throw new Error("Openverse HTTP "+response.status);
+      if(!response.ok) throw new Error("Openverse HTTP "+response.status);
       const data=await response.json();
       return {query:queryText,results:Array.isArray(data?.results)?data.results:[]};
     }));
     const byId=new Map();
-    for(const result of searches)for(const item of result.results)if(item?.id&&!byId.has(item.id))byId.set(item.id,item);
+    for(const result of searches) for(const item of result.results) if(item?.id&&!byId.has(item.id)) byId.set(item.id,item);
     const candidates=[];
     for(const item of byId.values()) {
       const license=String(item.license||"").toLowerCase();
-      if(!["cc0","pdm","by","by-sa"].includes(license))continue;
-      if(item.mature===true)continue;
-      if(!["jpg","jpeg","png"].includes(String(item.filetype||"").toLowerCase()))continue;
-      if(Number(item.width||0)<600||Number(item.height||0)<340)continue;
-      if(!isSafePublicHttpsImageUrl(item.url))continue;
+      if(!["cc0","pdm","by","by-sa"].includes(license)||item.mature===true) continue;
+      if(!["jpg","jpeg","png"].includes(String(item.filetype||"").toLowerCase())) continue;
+      if(Number(item.width||0)<700||Number(item.height||0)<390) continue;
+      if(!isSafePublicHttpsImageUrl(item.url)) continue;
       const tags=Array.isArray(item.tags)?item.tags.map(tag=>String(tag?.name||"")).join(" "):"";
-      const metadata={ImageDescription:{value:String(item.title||"")+" "+tags+" "+String(item.creator||"")}};
+      const metadata={ImageDescription:{value:String(item.title||"")+" "+tags}};
       const scored=imageCandidateScore(post,{title:String(item.title||""),categories:[]},metadata);
-      if(!scored)continue;
+      if(!scored) continue;
       const licenseUrl=String(item.license_url||"");
-      if(!/^https:\/\//i.test(licenseUrl))continue;
+      if(!/^https:\/\//i.test(licenseUrl)) continue;
       const landingUrl=String(item.foreign_landing_url||item.detail_url||"");
       const safeLanding=isSafePublicHttpsImageUrl(landingUrl)?landingUrl:"";
       candidates.push({
@@ -1353,31 +1397,31 @@ async function findOpenverseNewsPhoto(post) {
     }
     candidates.sort((a,b)=>b.score-a.score);
     const selected=candidates[0]||null;
-    if(selected)log("openverse_photo_selected",{postId:Number(post.id),title:selected.title,provider:selected.provider,license:selected.license,score:selected.score,queries:selectedQueries});
-    else log("openverse_photo_not_found",{postId:Number(post.id),queries:selectedQueries,candidateCount:byId.size});
+    if(selected) log("openverse_photo_selected",{postId:Number(post.id),title:selected.title,provider:selected.provider,license:selected.license,score:selected.score,queries,candidateCount:byId.size});
+    else log("openverse_photo_not_found",{postId:Number(post.id),queries,candidateCount:byId.size});
     return selected;
   } catch(error) {
-    log("openverse_photo_search_failed",{postId:Number(post.id),queries:selectedQueries,error:String(error.message||error).slice(0,180)});
+    log("openverse_photo_search_failed",{postId:Number(post.id),queries,error:String(error.message||error).slice(0,180)});
     return null;
   }
 }
 function openversePhotoCaption(post,photo,urgent=false) {
   const author=photo.creator?htmlEscape(photo.creator):"автор не указан";
-  const title=photo.title?htmlEscape(photo.title.slice(0,100)):"";
+  const title=photo.title?htmlEscape(photo.title.slice(0,90)):"";
   const source=photo.landingUrl?"<a href='"+htmlEscape(photo.landingUrl)+"'>"+htmlEscape(photo.provider||"Openverse")+"</a>":htmlEscape(photo.provider||"Openverse");
   const licenseLabel=(photo.license==="cc0"?"CC0":photo.license==="pdm"?"Public Domain Mark":photo.license.toUpperCase())+(photo.licenseVersion?" "+htmlEscape(photo.licenseVersion):"");
   const license="<a href='"+htmlEscape(photo.licenseUrl)+"'>"+licenseLabel+"</a>";
-  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>Фото-иллюстрация</i>: "+author+(title?" · "+title:"")+" · "+source+" · "+license;
+  return (formatPhotoCaption(post,urgent)+"\n\n📷 <i>Фото-иллюстрация</i>: "+author+(title?" · "+title:"")+" · "+source+" · "+license).slice(0,990);
 }
-
 function commonsPhotoCaption(post,photo,urgent=false) {
   const date=photo.captureDate?" · дата съёмки: "+htmlEscape(photo.captureDate):"";
   const label=photo.captureDate&&post.posted_at&&new Date(photo.captureDate).getTime()<new Date(post.posted_at).getTime()?"Архивное фото":"Фото-иллюстрация";
-  const author=photo.author?htmlEscape(photo.author.slice(0,140)):"автор не указан";
+  const author=photo.author?htmlEscape(photo.author.slice(0,120)):"автор не указан";
   const sourceLink="<a href='"+htmlEscape(photo.pageUrl)+"'>Wikimedia Commons</a>";
   const licenseLink=photo.licenseUrl?"<a href='"+htmlEscape(photo.licenseUrl)+"'>"+htmlEscape(photo.license)+"</a>":htmlEscape(photo.license);
-  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+label+"</i>: "+author+" · "+sourceLink+" · "+licenseLink+date;
+  return (formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+label+"</i>: "+author+" · "+sourceLink+" · "+licenseLink+date).slice(0,990);
 }
+
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
   if(post.video_url) {
     try {
@@ -1483,52 +1527,108 @@ async function publishDigestIfDue(config,credentials) {
   log("digest_cards_published",{count:sent,withMedia:posts.filter(p=>p.media_url).length,intervalMinutes});
   return sent;
 }
-function amsterdamParts(date=new Date()) {
+function moscowParts(date=new Date()) {
   const parts=new Intl.DateTimeFormat("en-GB",{
-    timeZone:"Europe/Amsterdam",year:"numeric",month:"2-digit",day:"2-digit",
+    timeZone:"Europe/Moscow",year:"numeric",month:"2-digit",day:"2-digit",
     hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"
   }).formatToParts(date);
   const values=Object.fromEntries(parts.filter(part=>part.type!=="literal").map(part=>[part.type,Number(part.value)]));
   return values;
 }
-function amsterdamLocalToUtc(dateKey,hour=0,minute=0) {
+function moscowLocalToUtc(dateKey,hour=0,minute=0) {
   const [year,month,day]=String(dateKey).split("-").map(Number);
   const target=Date.UTC(year,month-1,day,hour,minute,0);
   let guess=target;
   for(let i=0;i<4;i++) {
-    const parts=amsterdamParts(new Date(guess));
+    const parts=moscowParts(new Date(guess));
     const represented=Date.UTC(parts.year,parts.month-1,parts.day,parts.hour,parts.minute,parts.second);
     guess+=target-represented;
   }
   return new Date(guess);
 }
+
 function formatDailyRoundup(posts,dateKey) {
-  const start=amsterdamLocalToUtc(dateKey,0,0);
+  const start=moscowLocalToUtc(dateKey,0,0);
   const dateLabel=new Intl.DateTimeFormat("ru-RU",{
-    timeZone:"Europe/Amsterdam",day:"numeric",month:"long",year:"numeric"
+    timeZone:"Europe/Moscow",day:"numeric",month:"long",year:"numeric"
   }).format(start);
   const lines=[
-    "🌙 <b>RBN AGENCY · ГЛАВНОЕ ЗА ДЕНЬ</b>",
-    "<i>"+htmlEscape(dateLabel)+"</i>",
+    "🌙 <b>RBN AGENCY</b>  /  <b>ГЛАВНОЕ ЗА ДЕНЬ</b>",
+    "<i>"+htmlEscape(dateLabel)+" · Москва</i>",
     "",
-    "Самые важные события дня"
+    "━━━━━━━━━━━━━━━━━━"
   ];
   for(let i=0;i<posts.length;i++) {
     const post=posts[i];
-    const headline=htmlEscape(String(post.headline||"Новость").slice(0,140));
-    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
+    const headline=htmlEscape(String(post.headline||"Новость").replace(/\s+/g," ").trim().slice(0,135));
+    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,220));
+    const topic=post.topic?"<i>"+htmlEscape(String(post.topic).slice(0,65))+"</i>":"";
+    const region=post.regions?"📍 "+htmlEscape(String(post.regions).slice(0,75)):"";
+    const source=isTelegraphPageUrl(post.url)?"":(post.url?"<a href='"+htmlEscape(post.url)+"'>"+htmlEscape(post.source_title||post.source||"Источник")+"</a>":"");
     lines.push("");
     lines.push("<b>"+(i+1)+". "+headline+"</b>");
+    if(topic) lines.push(topic);
     if(summary) lines.push(summary);
-    if(post.url&&!isTelegraphPageUrl(post.url)) lines.push("<a href='"+htmlEscape(post.url)+"'>"+htmlEscape(post.source_title||post.source||"Источник")+"</a>");
+    if(region) lines.push(region);
+    if(source) lines.push("Источник: "+source);
+    if(post.why_it_matters&&i<4) lines.push("💡 "+htmlEscape(String(post.why_it_matters).slice(0,105)));
   }
   lines.push("");
-  lines.push("<i>Редакционная сводка по публикациям отслеживаемых источников. Заявления сторон обозначены как заявления; наличие нескольких публикаций само по себе не означает независимое подтверждение.</i>");
+  lines.push("━━━━━━━━━━━━━━━━━━");
+  lines.push("<i>Редакционная сводка RBN Agency по публикациям отслеживаемых источников. Заявления сторон обозначены как заявления; несколько публикаций не считаются независимым подтверждением автоматически.</i>");
   return lines.join("\n").slice(0,3900);
 }
+
+async function runPinnedTest() {
+  const already=await getRuntime("manual_pin_test_at");
+  if(already) return {ok:true,alreadyPublished:true,messageId:Number(await getRuntime("manual_pin_test_message_id"))||null};
+  const row=await getConfig(),config=row.public_config||{},credentials=getCredentials(decryptSecrets(row.encrypted_secrets));
+  if(!credentials.botToken||!config.target_channel) throw new Error("Pin test requires a Telegram bot and target channel");
+  const now=new Date(),parts=moscowParts(now);
+  const dateKey=[parts.year,String(parts.month).padStart(2,"0"),String(parts.day).padStart(2,"0")].join("-");
+  const timeLabel=new Intl.DateTimeFormat("ru-RU",{timeZone:"Europe/Moscow",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(now);
+  const text=[
+    "🧪 <b>RBN AGENCY · ТЕСТ ЗАКРЕПЛЕНИЯ</b>",
+    "<i>"+dateKey+" · Москва, "+timeLabel+"</i>",
+    "",
+    "<b>Проверка редакционного оформления</b>",
+    "Это техническая тестовая публикация. Проверяем отправку сообщения в канал, новый визуальный формат и автоматическое закрепление.",
+    "",
+    "━━━━━━━━━━━━━━━━━━",
+    "📌 <b>Статус:</b> публикация отправлена и закреплена",
+    "🕒 <b>Время:</b> московское",
+    "",
+    "<i>RBN Agency · автоматическая редакция</i>"
+  ].join("\n");
+  const chatId=String(config.target_channel);
+  let pending=null;
+  try {pending=JSON.parse(await getRuntime("manual_pin_test_pending")||"null");} catch {}
+  let message=null;
+  if(pending&&pending.date===dateKey&&String(pending.chatId)===chatId&&Number(pending.messageId)>0) {
+    message={message_id:Number(pending.messageId)};
+  } else {
+    message=await sendTelegram(credentials.botToken,chatId,text);
+    await setRuntime("manual_pin_test_pending",JSON.stringify({date:dateKey,chatId,messageId:message.message_id}));
+  }
+  await pinTelegramMessage(credentials.botToken,chatId,message.message_id);
+  const oldMessageId=await getRuntime("daily_digest_pinned_message_id");
+  const oldChatId=await getRuntime("daily_digest_pinned_chat_id");
+  if(oldMessageId&&oldChatId&&String(oldChatId)===chatId&&Number(oldMessageId)!==Number(message.message_id)) {
+    try {await unpinTelegramMessage(credentials.botToken,chatId,oldMessageId);}
+    catch(error) {log("pin_test_previous_unpin_failed",{messageId:Number(oldMessageId),error:String(error.message||error).slice(0,160)});}
+  }
+  await setRuntime("daily_digest_pinned_message_id",String(message.message_id));
+  await setRuntime("daily_digest_pinned_chat_id",chatId);
+  await setRuntime("manual_pin_test_at",now.toISOString());
+  await setRuntime("manual_pin_test_message_id",String(message.message_id));
+  await setRuntime("manual_pin_test_pending","");
+  log("manual_pin_test_published_and_pinned",{date:dateKey,timezone:"Europe/Moscow",messageId:Number(message.message_id)});
+  return {ok:true,published:true,pinned:true,date:dateKey,timezone:"Europe/Moscow",messageId:Number(message.message_id)};
+}
+
 async function runDailyDigest() {
-  const now=new Date(),local=amsterdamParts(now);
-  if(local.hour!==22) return {ok:true,skipped:"outside_amsterdam_22",localHour:local.hour};
+  const now=new Date(),local=moscowParts(now);
+  if(local.hour!==22) return {ok:true,skipped:"outside_moscow_22",localHour:local.hour};
   const dateKey=[local.year,String(local.month).padStart(2,"0"),String(local.day).padStart(2,"0")].join("-");
   if(await getRuntime("daily_digest_date")===dateKey) return {ok:true,alreadyPublished:true,date:dateKey};
   const row=await getConfig(),config=row.public_config||{},credentials=getCredentials(decryptSecrets(row.encrypted_secrets));
@@ -1540,9 +1640,9 @@ async function runDailyDigest() {
   if(pending?.date===dateKey&&String(pending.chatId)===chatId&&Number(pending.messageId)>0) {
     message={message_id:Number(pending.messageId)};
   } else {
-    const dayStart=amsterdamLocalToUtc(dateKey,0,0);
+    const dayStart=moscowLocalToUtc(dateKey,0,0);
     const posts=await query(
-      "SELECT id,source,source_title,url,posted_at,headline,summary,why_it_matters,importance,corroborating_sources " +
+      "SELECT id,source,source_title,url,posted_at,headline,summary,why_it_matters,importance,corroborating_sources,topic,regions " +
       "FROM public.news_posts WHERE status='published' AND published_at IS NOT NULL AND posted_at >= $1 AND posted_at < $2 " +
       "AND headline IS NOT NULL AND COALESCE(importance,0)>=2 " +
       "ORDER BY importance DESC NULLS LAST,corroborating_sources DESC,posted_at DESC LIMIT 8",
@@ -1573,7 +1673,7 @@ async function runDailyDigest() {
   await setRuntime("daily_digest_pinned_chat_id",chatId);
   await setRuntime("daily_digest_date",dateKey);
   await setRuntime("daily_digest_pending","");
-  log("daily_digest_published_and_pinned",{date:dateKey,messageId:Number(message.message_id)});
+  log("daily_digest_published_and_pinned",{date:dateKey,timezone:"Europe/Moscow",messageId:Number(message.message_id)});
   return {ok:true,published:true,pinned:true,date:dateKey,messageId:Number(message.message_id)};
 }
 
@@ -1857,8 +1957,10 @@ async function handle(request) {
     try {
       const token=await internalRouteToken();
       const triggerName=String(envelope.trigger?.name||"");
-      const result=triggerName.startsWith("news-daily-digest-22-")
-        ? await runDailyDigest()
+      const result=triggerName==="news-daily-digest-test-pin"
+        ? await runPinnedTest()
+        : triggerName.startsWith("news-daily-digest-22-")
+          ? await runDailyDigest()
         : triggerName==="news-publisher-1m"
           ? await runPublicationTick()
           : triggerName==="news-collector-1m"
