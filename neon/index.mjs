@@ -953,7 +953,8 @@ function deriveSourceEditorialFallback(post) {
       }
     }
   }
-  const headline=String(titleRaw||"").replace(/^[^\p{L}\p{N}]+/u,"").replace(/\s+/g," ").trim().slice(0,180);
+  const headlineText=String(titleRaw||"").replace(/^[^\p{L}\p{N}]+/u,"").replace(/\s+/g," ").trim();
+  const headline=headlineText.length<=140?headlineText:headlineText.slice(0,141).replace(/\s+\S*$/,"").trim()+"…";
   return {headline,summary:String(summary||"").replace(/\s+/g," ").trim().slice(0,560)};
 }
 function removeRepeatedLeadHeadline(summary,headline) {
@@ -1053,7 +1054,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   for (const post of safePosts) {
     const item=byId.get(post.id); if (!item) continue;
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
-    const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
+    const regions=languageFallback?"":(Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"");
     const sourceFallback=deriveSourceEditorialFallback(post);
     const rawLanguageRejected=isNonRussianEditorialItem(item);
     const sourceIsRussian=sourceFallbackIsRussian(sourceFallback.headline+" "+sourceFallback.summary);
@@ -1078,7 +1079,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
     const fields={topic:normalizeNewsTopic(item.topic,editorialHeadline,editorialSummary),headline:editorialHeadline,
-      summary:editorialSummary,why:String(item.why_it_matters||"").slice(0,220),
+      summary:editorialSummary,why:languageFallback?"":String(item.why_it_matters||"").slice(0,220),
       claims:String(item.claims||"").slice(0,1200),uncertainties:String(item.uncertainties||"").slice(0,1200),
       count:Math.max(1,Number(item.corroborating_sources)||1)};
     if (item.duplicate_of) {
