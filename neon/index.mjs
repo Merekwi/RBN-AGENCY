@@ -178,6 +178,113 @@ function xmlField(item, tag) {
   const raw = match[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
   return decodeEntities(raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim());
 }
+function htmlAttribute(tag,name) {
+  const pattern=new RegExp("\\b"+name+"\\s*=\\s*(['\"])([\\s\\S]*?)\\1","i");
+  const match=String(tag||"").match(pattern);
+  return match?decodeEntities(match[2]).trim():"";
+}
+function safeArticleImageUrl(candidate,articleUrl) {
+  try {
+    const source=new URL(articleUrl);
+    const parsed=new URL(String(candidate||"").trim(),source);
+    if(parsed.protocol!=="https:"||parsed.username||parsed.password) return null;
+    const host=parsed.hostname.toLowerCase(),sourceHost=source.hostname.toLowerCase();
+    const sameHost=host===sourceHost||host.endsWith("."+sourceHost);
+    const riaCdn=(sourceHost==="ria.ru"||sourceHost.endsWith(".ria.ru"))&&(host==="ria.ru"||host.endsWith(".ria.ru"));
+    const telegramCdn=host==="telesco.pe"||host.endsWith(".telesco.pe");
+    if(!sameHost&&!riaCdn&&!telegramCdn) return null;
+    if(/(?:logo|avatar|favicon|sprite|pixel|tracking)/i.test(parsed.pathname)) return null;
+    parsed.hash="";
+    return parsed.toString();
+  } catch { return null; }
+}
+function extractRssImage(item,articleUrl) {
+  for(const match of String(item||"").matchAll(/<(?:enclosure|media:content|media:thumbnail)\b[^>]*>/gi)) {
+    const raw=htmlAttribute(match[0],"url");
+    const safe=safeArticleImageUrl(raw,articleUrl);
+    if(safe) return safe;
+  }
+  return null;
+}
+function parseArticlePage(html,articleUrl) {
+  const source=String(html||"").slice(0,2500000);
+  const meta={};
+  for(const match of source.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag=match[0],key=(htmlAttribute(tag,"property")||htmlAttribute(tag,"name")||htmlAttribute(tag,"itemprop")).toLowerCase();
+    const value=htmlAttribute(tag,"content");
+    if(key&&value&&!meta[key]) meta[key]=value;
+  }
+  let jsonBody="",jsonImage="";
+  function visitJson(value,depth=0) {
+    if(depth>8||value==null) return;
+    if(Array.isArray(value)){for(const item of value.slice(0,40)) visitJson(item,depth+1);return;}
+    if(typeof value!=="object") return;
+    if(!jsonBody&&typeof value.articleBody==="string") jsonBody=value.articleBody;
+    if(!jsonBody&&typeof value.description==="string"&&value.description.length>100) jsonBody=value.description;
+    if(!jsonImage) {
+      const image=value.image||value.thumbnailUrl||value.contentUrl;
+      const candidate=typeof image==="string"?image:Array.isArray(image)?(typeof image[0]==="string"?image[0]:image[0]?.url):(image?.url||image?.contentUrl);
+      if(candidate) jsonImage=String(candidate);
+    }
+    for(const [key,child] of Object.entries(value)) if(key==="@graph"||key==="mainEntity"||key==="itemListElement"||key==="mainEntityOfPage"||key==="hasPart") visitJson(child,depth+1);
+  }
+  for(const match of source.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    if(!/application\/ld\+json/i.test(match[1])) continue;
+    try{visitJson(JSON.parse(match[2].trim()));}catch{}
+  }
+  const mainMatch=source.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i)||source.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  const contentHtml=mainMatch?mainMatch[1]:source;
+  const paragraphTexts=[];
+  for(const match of contentHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)) {
+    const value=stripHtml(match[1]).replace(/\s+/g," ").trim();
+    if(value.length<45||/подписывайтесь|читайте также|читайте в|реклама|на правах рекламы|возможно, вам будет интересно|все права защищены/i.test(value)) continue;
+    if(!paragraphTexts.includes(value)) paragraphTexts.push(value);
+    if(paragraphTexts.join(" ").length>=6500) break;
+  }
+  const articleBody=String(jsonBody||paragraphTexts.join("\n\n")||"").replace(/\s+/g," ").trim();
+  const description=String(meta["og:description"]||meta.description||meta["twitter:description"]||"").replace(/\s+/g," ").trim();
+  const body=articleBody.length>=70?articleBody:(description.length>=70?description:"");
+  const imageCandidates=[meta["og:image:secure_url"],meta["og:image"],meta["twitter:image"],meta["twitter:image:src"],jsonImage];
+  let image=null;
+  for(const candidate of imageCandidates) {image=safeArticleImageUrl(candidate,articleUrl);if(image)break;}
+  return {body:body.slice(0,6500),image};
+}
+async function enrichRiaArticle(post) {
+  if(String(post.source||"")!=="rian_ru"||!post.url) return post;
+  const currentText=String(post.text||"").trim();
+  const needsBody=currentText.length<650;
+  const needsImage=!post.media_url;
+  if(!needsBody&&!needsImage) return post;
+  try {
+    const articleUrl=new URL(post.url);
+    if(articleUrl.protocol!=="https:"||!(articleUrl.hostname==="ria.ru"||articleUrl.hostname.endsWith(".ria.ru"))) return post;
+    const response=await fetch(articleUrl.toString(),{
+      headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.3; news article preview)","accept":"text/html,application/xhtml+xml"},
+      signal:AbortSignal.timeout(9000)
+    });
+    if(!response.ok) throw new Error("RIA article HTTP "+response.status);
+    const html=await response.text();
+    const parsed=parseArticlePage(html,articleUrl.toString());
+    let text=currentText,media=post.media_url||null;
+    if(needsBody&&parsed.body) {
+      const normalizedBody=parsed.body.toLowerCase().replace(/\s+/g," ");
+      const normalizedText=text.toLowerCase().replace(/\s+/g," ");
+      if(!normalizedText.includes(normalizedBody.slice(0,Math.min(100,normalizedBody.length)))) {
+        text=[text,parsed.body].filter(Boolean).join("\n\n").slice(0,12000);
+      }
+    }
+    if(needsImage&&parsed.image) media=parsed.image;
+    if(text!==currentText||media!==post.media_url) {
+      log("ria_article_enriched",{postId:Number(post.id),addedBody:text.length>currentText.length,foundImage:Boolean(media),textLength:text.length});
+    } else {
+      log("ria_article_no_extra_content",{postId:Number(post.id),bodyLength:parsed.body.length,foundImage:Boolean(parsed.image)});
+    }
+    return {...post,text,media_url:media};
+  } catch(error) {
+    log("ria_article_enrichment_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
+    return post;
+  }
+}
 function parseRiaRss(xml) {
   const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)].slice(0, 30);
   const posts = [];
@@ -185,11 +292,12 @@ function parseRiaRss(xml) {
     const item = match[1];
     const title = xmlField(item, "title");
     const description = stripHtml(xmlField(item, "description"));
+    const encodedContent = stripHtml(xmlField(item, "content:encoded"));
     const link = xmlField(item, "link");
     const rawDate = xmlField(item, "pubDate");
     const date = rawDate ? new Date(rawDate) : new Date();
     if (!title || !link || Number.isNaN(date.getTime())) continue;
-    const text = [title, description].filter(Boolean).join("\n\n").slice(0, 12000);
+    const text = [title, description, encodedContent].filter(Boolean).join("\n\n").slice(0, 12000);
     if (text.length < 20) continue;
     const digest = createHash("sha256").update(link).digest("hex").slice(0, 3);
     const timePart = BigInt(Math.floor(date.getTime() / 1000)) * 1000n;
@@ -200,7 +308,8 @@ function parseRiaRss(xml) {
       message_id: messageId,
       text,
       posted_at: date.toISOString(),
-      url: link
+      url: link,
+      media_url: extractRssImage(item,link)
     });
   }
   return posts.sort((a, b) => a.message_id - b.message_id);
@@ -348,12 +457,32 @@ async function getQuota(provider="openrouter") {
 async function setQuota(key,value) {
   await query("INSERT INTO public.news_runtime_state(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()",[key,String(value)]);
 }
+function meaningfulWords(value) {
+  return String(value||"").toLowerCase().replace(/ё/g,"е").match(/[a-zа-я]{3,}/giu)||[];
+}
+function repeatsSourceHeadline(headline,summary) {
+  const a=[...new Set(meaningfulWords(headline))],b=[...new Set(meaningfulWords(summary))];
+  if(a.length<5||b.length<5) return false;
+  const bSet=new Set(b);
+  const overlap=a.filter(token=>bSet.has(token)).length/a.length;
+  const newWords=b.filter(token=>!a.includes(token));
+  return overlap>=0.72&&newWords.length<=2;
+}
+function hasSubstantiveRiaBody(text) {
+  const lines=String(text||"").split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+  if(lines.length<2) return false;
+  const first=lines[0],rest=lines.slice(1).join(" ");
+  return rest.length>=65&&!repeatsSourceHeadline(first,rest);
+}
 function analysisPrompt(posts) {
   return [
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
     "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean). Не пропускай id.",
     "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов.",
     "ДЛИНА: summary — 1-2 коротких предложения, обычно 180-320 символов, жёсткий максимум 420 символов. Сразу сообщай суть: кто, что сделал или произошло, где и когда, если известно. Не добавляй длинную предысторию, общие рассуждения, повторы заголовка и фразы ради объёма. why_it_matters — необязательная дополнительная мысль, максимум одно короткое предложение до 130 символов; оставляй пустой строкой, если она ничего конкретного не добавляет.",
+    "САМОЕ ВАЖНОЕ: заголовок не является содержанием новости. summary обязан раскрыть сам факт и ответить на главный вопрос заголовка. Если заголовок спрашивает «сохранится ли», «что произошло», «почему» или «когда», в summary дай конкретный ответ из текста сообщения: прогноз, решение, результат, цифры, сроки, место, участников или последствия — если они есть в источнике. Не пиши «синоптик рассказал/прокомментировал», когда в источнике есть сам прогноз.",
+    "ПРОВЕРКА ПОЛНОТЫ: summary не должен повторять заголовок другими словами. Он должен добавлять минимум две конкретные детали из исходного текста. Если исходник содержит только заголовок или не даёт ответа на главный вопрос, не додумывай: выставь should_publish=false и is_news=false, чтобы не публиковать пустую карточку. Не заполняй пробелы общими фразами.",
+    "why_it_matters оставляй пустым, если нет реального конкретного последствия. Запрещены автоматические выводы вроде «помогает планировать безопасность», «свидетельствует о напряжённости» и «может повлиять на ситуацию», если источник прямо не даёт основания для такого вывода.",
     "НЕ ПИШИ: «В этой статье», «Что известно», «Почему это важно» как повторяющиеся рубрики, длинные лиды, выводы от себя, риторические вопросы, канцелярит и клише вроде «ситуация продолжает развиваться», если источник этого не сообщает. Не превращай каждую новость в одинаковую карточку с одинаковыми оборотами.",
     "ТОЧНОСТЬ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. Слова чиновника, армии, ведомства или стороны конфликта обязательно атрибутируй как заявление этой стороны. Не пиши «подтверждено», если независимые источники в наборе не подтверждают одно событие.",
     "Это широкая новостная лента, а не только международная политика. Учитывай значимые события внутри одной страны и города: происшествия, пожары, аварии, суды, решения властей, протесты, экономика, инфраструктура, безопасность, оборонные предприятия и общество. Не понижай важность только из-за локального масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
@@ -368,10 +497,17 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
   const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
   if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
   const batchLimit=provider==="kyrune"?KYRUNE_AI_BATCH:MAX_AI_BATCH;
-  const posts=await query("SELECT id,source,source_title,text,posted_at,url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
+  const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
   if (!posts.length) return {analyzed:0,quota:quota.used,provider};
-  const textLimit=provider==="kyrune"?1600:3000;
-  const safePosts=posts.map(p=>({...p,id:Number(p.id),text:String(p.text||"").slice(0,textLimit)}));
+  const enrichedPosts=await Promise.all(posts.map(post=>enrichRiaArticle(post)));
+  for(let i=0;i<posts.length;i++) {
+    const before=posts[i],after=enrichedPosts[i];
+    if(String(before.text||"")!==String(after.text||"")||String(before.media_url||"")!==String(after.media_url||"")) {
+      await query("UPDATE public.news_posts SET text=$2,media_url=$3 WHERE id=$1",[before.id,String(after.text||""),after.media_url||null]);
+    }
+  }
+  const textLimit=provider==="kyrune"?2600:5000;
+  const safePosts=enrichedPosts.map(p=>({...p,id:Number(p.id),text:String(p.text||"").slice(0,textLimit)}));
   // Reserve quota before calling the provider: failed, timed-out, and malformed replies also consume provider quota.
   await setQuota(quota.key,quota.used+1);
   await setRuntime("last_ai_request_at",new Date().toISOString());
@@ -392,8 +528,13 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
     const isNews=item.is_news===true&&item.should_publish!==false;
     const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
-    const status=!isNews||importance<Number(config.min_importance||2)?"skipped":
+    const sourceHeadline=String(post.text||"").split(/\\r?\\n/)[0].trim();
+    const headlineEcho=repeatsSourceHeadline(sourceHeadline,String(item.summary||""));
+    const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
+    const editorialRejected=headlineEcho||insufficientRiaSource;
+    const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
+    if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,summaryLength:String(item.summary||"").length});
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
     const fields={topic:String(item.topic||"Международные события").slice(0,120),headline:String(item.headline||"Новостное сообщение").slice(0,400),
