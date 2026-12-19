@@ -12,8 +12,10 @@ function getSqlClient() {
 const APP_NAME = "RBN Agency";
 const DEFAULT_MODEL = "openrouter/free";
 const MAX_AI_BATCH = 12;
+const KYRUNE_AI_BATCH = 6;
 const OPENROUTER_DAILY_LIMIT = 45;
-const KYRUNE_POOL_DAILY_LIMIT = 45;
+// 100 calls x 6 source messages ~= 600 news items/day through the six-key ERO pool.
+const KYRUNE_POOL_DAILY_LIMIT = 100;
 const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT;
 const KYRUNE_PUBLIC_CHAT_URL = "https://br-divine-mud-bg4yk8bu-eroapi.compute.c-9.eu-central-1.aws.neon.tech/api/ero/public-chat";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
@@ -281,7 +283,7 @@ async function openRouterChat(apiKey,model,messages,maxTokens=2400) {
   const response=await fetch("https://openrouter.ai/api/v1/chat/completions",{
     method:"POST",
     headers:{"authorization":"Bearer "+apiKey,"content-type":"application/json","http-referer":"https://rbn-agency.neon.tech","x-title":APP_NAME},
-    body:JSON.stringify({model:model||DEFAULT_MODEL,messages,temperature:0.15,max_tokens:maxTokens,reasoning:{effort:"none"}}),
+    body:JSON.stringify({model:model||DEFAULT_MODEL,messages,temperature:0.3,max_tokens:maxTokens,reasoning:{effort:"none"}}),
     signal:AbortSignal.timeout(90000),
   });
   const body=await response.text();
@@ -348,23 +350,27 @@ async function setQuota(key,value) {
 }
 function analysisPrompt(posts) {
   return [
-    "Ты редактор международного новостного агентства. Анализируй только факты в сообщениях. Не додумывай детали и не превращай заявления сторон в установленные факты.",
-    "Верни только валидный JSON объект формата {\"items\":[...]}. Для каждого входного id верни один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary (2-3 предложения по-русски), why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean).",
-    "Отделяй факт публикации заявления от истинности заявления. Если источник сообщает слова чиновника, армии, ведомства или стороны конфликта, укажи, что это их заявление. Не используй «подтверждено», если другие независимые источники в переданном наборе не сообщают то же событие.",
-    "Это новостная лента, а не только международный дайджест. Считай новостями также значимые события внутри одной страны и города: происшествия, пожары, аварии, суды, решения властей, протесты, экономика, инфраструктура, безопасность, оборонные предприятия, общество. Не понижай importance только из-за локального масштаба. Важные региональные новости обычно 3-7, крупные происшествия 5-9. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы. Для каналов Дождь, Топор Live и других новостных источников сохраняй разнообразие тем, не отдавай предпочтение только политическим заявлениям.",
-    "Если два сообщения описывают одно событие, укажи duplicate_of у повторного и corroborating_sources у основного. Не считай перепечатку одного заявления независимым подтверждением.",
-    "Важные локальные события не отбрасывай только потому, что они произошли в одном городе или одной стране. Крупные промышленные пожары, аварии на стратегических/оборонных предприятиях, эвакуации, угрозы населению и значимые происшествия должны получать importance 6-9 в зависимости от масштаба. Мелкие бытовые происшествия обычно 1-3.",
-    "importance 9-10 означает исключительное событие, требующее немедленного уведомления. Не злоупотребляй срочностью.",
-    "Сообщения: "+JSON.stringify(posts),
+    "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
+    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean). Не пропускай id.",
+    "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов.",
+    "ДЛИНА: summary — 1-2 коротких предложения, обычно 180-320 символов, жёсткий максимум 420 символов. Сразу сообщай суть: кто, что сделал или произошло, где и когда, если известно. Не добавляй длинную предысторию, общие рассуждения, повторы заголовка и фразы ради объёма. why_it_matters — необязательная дополнительная мысль, максимум одно короткое предложение до 130 символов; оставляй пустой строкой, если она ничего конкретного не добавляет.",
+    "НЕ ПИШИ: «В этой статье», «Что известно», «Почему это важно» как повторяющиеся рубрики, длинные лиды, выводы от себя, риторические вопросы, канцелярит и клише вроде «ситуация продолжает развиваться», если источник этого не сообщает. Не превращай каждую новость в одинаковую карточку с одинаковыми оборотами.",
+    "ТОЧНОСТЬ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. Слова чиновника, армии, ведомства или стороны конфликта обязательно атрибутируй как заявление этой стороны. Не пиши «подтверждено», если независимые источники в наборе не подтверждают одно событие.",
+    "Это широкая новостная лента, а не только международная политика. Учитывай значимые события внутри одной страны и города: происшествия, пожары, аварии, суды, решения властей, протесты, экономика, инфраструктура, безопасность, оборонные предприятия и общество. Не понижай важность только из-за локального масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
+    "Если несколько сообщений описывают одно событие, пометь повтор через duplicate_of, а у основного сообщения укажи число corroborating_sources. Перепечатки одного заявления не считай независимым подтверждением.",
+    "importance 9-10 — исключительное событие для немедленного уведомления; не злоупотребляй срочностью. Важные локальные события обычно 3-7, крупные происшествия 5-9, мелкие бытовые происшествия 1-3.",
+    "Технические поля claims и uncertainties заполняй кратко, не более 180 символов каждое. Ответ должен быть компактным и машинно-читаемым JSON.",
+    "Входные сообщения: "+JSON.stringify(posts),
   ].join("\n\n");
 }
 async function analyzeBatch(apiKey,config,provider="openrouter") {
   const quota=await getQuota(provider);
   const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
   if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
-  const posts=await query("SELECT id,source,source_title,text,posted_at,url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+MAX_AI_BATCH);
+  const batchLimit=provider==="kyrune"?KYRUNE_AI_BATCH:MAX_AI_BATCH;
+  const posts=await query("SELECT id,source,source_title,text,posted_at,url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
   if (!posts.length) return {analyzed:0,quota:quota.used,provider};
-  const textLimit=provider==="kyrune"?2200:3500;
+  const textLimit=provider==="kyrune"?1600:3000;
   const safePosts=posts.map(p=>({...p,id:Number(p.id),text:String(p.text||"").slice(0,textLimit)}));
   // Reserve quota before calling the provider: failed, timed-out, and malformed replies also consume provider quota.
   await setQuota(quota.key,quota.used+1);
@@ -391,7 +397,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter") {
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
     const fields={topic:String(item.topic||"Международные события").slice(0,120),headline:String(item.headline||"Новостное сообщение").slice(0,400),
-      summary:String(item.summary||post.text).slice(0,3000),why:String(item.why_it_matters||"").slice(0,1200),
+      summary:String(item.summary||post.text).slice(0,560),why:String(item.why_it_matters||"").slice(0,220),
       claims:String(item.claims||"").slice(0,1200),uncertainties:String(item.uncertainties||"").slice(0,1200),
       count:Math.max(1,Number(item.corroborating_sources)||1)};
     if (item.duplicate_of) {
@@ -421,30 +427,27 @@ async function sendTelegram(botToken,chatId,text) {
 }
 function formatNews(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
-  const certainty=post.certainty==="high"?"высокая":post.certainty==="medium"?"средняя":"низкая";
-  const evidence=Number(post.corroborating_sources)>1?"есть совпадения в нескольких каналах":"пока один источник";
-  const stamp=htmlEscape(new Date(post.posted_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}));
+  const evidence=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   const link=htmlEscape(post.url||"");
-  return (urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b>")+
-    "\n\n<b>"+htmlEscape(post.headline||"Новость")+"</b>"+
-    "\n\n"+htmlEscape(post.summary||post.text||"")+
-    (post.why_it_matters?"\n\n💡 <b>Почему это важно:</b> "+htmlEscape(post.why_it_matters):"")+
-    "\n\n🔎 <b>Источник:</b> <a href='"+link+"'>"+source+"</a>"+
-    "\n🧾 <b>Проверка:</b> "+evidence+" · уверенность "+certainty+
-    "\n🕒 <b>Время:</b> "+stamp+
-    "\n\n<i>RBN Agency · Новости без домыслов</i>";
+  const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
+  const summary=htmlEscape(String(post.summary||post.text||"").slice(0,720));
+  const why=String(post.why_it_matters||"").trim();
+  return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
+    "\n\n<b>"+headline+"</b>"+
+    "\n\n"+summary+
+    (why?"\n\n<i>"+htmlEscape(why.slice(0,180))+"</i>":"")+
+    "\n\n↗ <a href='"+link+"'>"+source+"</a> · "+evidence+
+    "\n\n<i>RBN Agency</i>";
 }
 function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const link=htmlEscape(post.url||"");
-  const date=htmlEscape(new Date(post.posted_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}));
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-  const summary=htmlEscape(String(post.summary||post.text||"").slice(0,440));
+  const summary=htmlEscape(String(post.summary||post.text||"").slice(0,420));
   const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
-  return (urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b>")+
+  return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
     "\n\n<b>"+headline+"</b>\n\n"+summary+
-    "\n\n🔎 <a href='"+link+"'>Источник: "+source+"</a>"+
-    "\n🧾 Проверка: "+check+" · "+date;
+    "\n\n↗ <a href='"+link+"'>"+source+"</a> · "+check;
 }
 async function sendTelegramPhoto(botToken,chatId,photo,caption) {
   if (!String(photo||"").startsWith("https://")) throw new Error("Invalid media URL");
@@ -523,12 +526,11 @@ async function generateCloudflareNewsImage(credentials,post) {
     log("cloudflare_image_quota_reached",{limit:CLOUDFLARE_IMAGE_DAILY_LIMIT,postId:Number(post.id)});
     return null;
   }
-  const seed=createHash("sha256").update("rbn-image:"+post.id+":"+String(post.headline||"")).digest().readUInt32BE(0)&0x7fffffff;
   const url="https://api.cloudflare.com/client/v4/accounts/"+encodeURIComponent(credentials.cloudflareAccountId)+"/ai/run/"+CLOUDFLARE_IMAGE_MODEL;
   const response=await fetch(url,{
     method:"POST",
     headers:{"authorization":"Bearer "+credentials.cloudflareApiToken,"content-type":"application/json","accept":"application/json"},
-    body:JSON.stringify({prompt:buildNewsImagePrompt(post),steps:4,seed}),
+    body:JSON.stringify({prompt:buildNewsImagePrompt(post),steps:4}),
     signal:AbortSignal.timeout(90000),
   });
   const contentType=String(response.headers.get("content-type")||"").toLowerCase();
@@ -547,8 +549,8 @@ async function generateCloudflareNewsImage(credentials,post) {
     bytes=Buffer.from(encoded,"base64");
   }
   if(!bytes||bytes.byteLength<8000||bytes.byteLength>10*1024*1024) throw new Error("Cloudflare Workers AI returned an image with an invalid size");
-  log("cloudflare_news_image_generated",{postId:Number(post.id),bytes:bytes.byteLength,quota,seed,model:CLOUDFLARE_IMAGE_MODEL});
-  return {bytes,quota,seed};
+  log("cloudflare_news_image_generated",{postId:Number(post.id),bytes:bytes.byteLength,quota,model:CLOUDFLARE_IMAGE_MODEL});
+  return {bytes,quota};
 }
 function generatedImageCaption(post,urgent=false) {
   return formatPhotoCaption(post,urgent)+"\n🖼️ <i>Иллюстрация создана ИИ</i>";
