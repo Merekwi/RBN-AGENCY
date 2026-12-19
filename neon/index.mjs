@@ -709,13 +709,20 @@ async function handle(request) {
     log("trigger_delivery_verified",{triggerId:envelope.trigger?.id || null,triggerName:envelope.trigger?.name || null,scheduledAt:envelope.data?.scheduled_at || null});
     try {
       const token=await internalRouteToken();
-      const result=token && path==="/internal/publish/"+token
+      const triggerName=String(envelope.trigger?.name||"");
+      const result=triggerName==="news-publisher-1m"
         ? await runPublicationTick()
-        : token && path==="/internal/collect/"+token
+        : triggerName==="news-collector-1m"
           ? await runCollectionTick()
-          : token && path==="/internal/ai-boost/"+token
+          : triggerName==="news-ai-worker-5m"
             ? await runAiBacklogTick()
-            : await runTick();
+            : token && path==="/internal/publish/"+token
+              ? await runPublicationTick()
+              : token && path==="/internal/collect/"+token
+                ? await runCollectionTick()
+                : token && path==="/internal/ai-boost/"+token
+                  ? await runAiBacklogTick()
+                  : await runTick();
       return json({ok:true,invocationId:neonInvocationId,result});
     } catch (error) {
       log("trigger_tick_failed",{path:loggedPath,error:String(error.message||error).slice(0,300)});
