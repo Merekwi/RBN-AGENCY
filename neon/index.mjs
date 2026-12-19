@@ -92,7 +92,7 @@ function pickSecret(secrets, names) {
 function getCredentials(secrets) {
   return {
     botToken: pickSecret(secrets, ["telegram_bot_token","telegramBotToken","bot_token","botToken","TELEGRAM_BOT_TOKEN","BOT_TOKEN","telegram_token"]),
-    openRouterKey: pickSecret(secrets, ["openrouter_api_key","openRouterApiKey","openrouter_key","openRouterKey","OPENROUTER_API_KEY","ai_api_key","model_api_key"]),
+    openRouterKey: pickSecret(secrets, ["openrouter_api_key","openRouterApiKey","openrouter_key","openRouterKey","OPENROUTER_API_KEY","openai_key","openaiApiKey","openaiKey","openaikey","ai_api_key","model_api_key"]),
     telegramApiId: pickSecret(secrets, ["telegram_api_id","telegramApiId","TELEGRAM_API_ID"]),
     telegramApiHash: pickSecret(secrets, ["telegram_api_hash","telegramApiHash","TELEGRAM_API_HASH"]),
   };
