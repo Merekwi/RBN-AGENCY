@@ -620,10 +620,13 @@ async function handle(request) {
     }
     log("trigger_delivery_verified",{triggerId:envelope.trigger?.id || null,triggerName:envelope.trigger?.name || null,scheduledAt:envelope.data?.scheduled_at || null});
     try {
-      const result=await runTick();
+      const token=await internalRouteToken();
+      const result=token && path==="/internal/publish/"+token
+        ? await runPublicationTick()
+        : await runTick();
       return json({ok:true,invocationId:neonInvocationId,result});
     } catch (error) {
-      log("trigger_tick_failed",{error:String(error.message||error).slice(0,300)});
+      log("trigger_tick_failed",{path:loggedPath,error:String(error.message||error).slice(0,300)});
       return json({ok:false,error:String(error.message||error).slice(0,300)},500);
     }
   }
