@@ -589,7 +589,13 @@ function commonsAllowedLicense(metadata) {
   const creativeCommons=/\bcc[-\s]?by(?:[-\s]?sa)?\b|creativecommons\.org\/licenses\/by(?:-sa)?\//i.test(combined);
   if(!publicDomain&&!creativeCommons) return null;
   const label=name|| (publicDomain?"Public domain":"Creative Commons");
-  return {label,url:/^https:\/\//i.test(url)?url:(publicDomain?"https://creativecommons.org/publicdomain/mark/1.0/":"https://creativecommons.org/licenses/") ,requiresAttribution:creativeCommons&&!publicDomain};
+  let licenseUrl=/^https:\/\//i.test(url)?url:"";
+  if(!licenseUrl&&publicDomain) licenseUrl=/\bcc0\b/i.test(combined)?"https://creativecommons.org/publicdomain/zero/1.0/":"https://creativecommons.org/publicdomain/mark/1.0/";
+  if(!licenseUrl&&creativeCommons) {
+    const version=(name.match(/\b(?:[1-4]\.0|2\.5|2\.0|3\.0)\b/)||[])[0];
+    if(version) licenseUrl="https://creativecommons.org/licenses/"+(/sa\b/i.test(name)?"by-sa":"by")+"/"+version+"/";
+  }
+  return {label,url:licenseUrl,requiresAttribution:creativeCommons&&!publicDomain};
 }
 function commonsCaptureDate(metadata) {
   const raw=commonsField(metadata,"DateTimeOriginal");
