@@ -477,6 +477,23 @@ async function handle(request) {
   const url=new URL(request.url);
   let path=String(url.pathname||"/");
   while (path.length>1 && path.endsWith("/")) path=path.slice(0,-1);
+  const neonInvocationId=request.headers.get("x-neon-trigger-invocation-id") || "";
+  if (request.method==="POST" && neonInvocationId) {
+    let envelope={};
+    try { envelope=await request.clone().json(); } catch {}
+    if (!envelope || envelope.invocation_id!==neonInvocationId || envelope.trigger?.type!=="schedule") {
+      log("trigger_delivery_rejected",{headerPresent:true,bodyMatches:Boolean(envelope && envelope.invocation_id===neonInvocationId),triggerType:envelope?.trigger?.type || null});
+      return json({ok:false,error:"Invalid Neon trigger delivery"},401);
+    }
+    log("trigger_delivery_verified",{triggerId:envelope.trigger?.id || null,triggerName:envelope.trigger?.name || null,scheduledAt:envelope.data?.scheduled_at || null});
+    try {
+      const result=await runTick();
+      return json({ok:true,invocationId:neonInvocationId,result});
+    } catch (error) {
+      log("trigger_tick_failed",{error:String(error.message||error).slice(0,300)});
+      return json({ok:false,error:String(error.message||error).slice(0,300)},500);
+    }
+  }
   if (path==="/__trigger_ping") {
     let envelope={};
     try { envelope=await request.clone().json(); } catch {}
