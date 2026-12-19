@@ -586,8 +586,9 @@ function analysisPrompt(posts) {
   ].join("\n\n");
 }
 
+
 const STORY_DUPLICATE_STOPWORDS=new Set(["это","как","что","для","при","после","перед","через","около","более","менее","между","также","уже","еще","если","когда","где","который","которая","которые","которое","его","ее","они","она","этот","эта","эти","быть","будет","были","был","была","есть","нет","может","могут","стали","стал","стала","сегодня","вчера","завтра","сейчас","сообщил","сообщила","сообщили","заявил","заявила","заявили","рассказал","рассказала","отметил","отметила","назвал","назвала","объявил","объявила","принял","приняла","решил","решила","начал","начала","планирует","новый","новая","новое","новые","первый","первая","первые","один","одна","одно","несколько","такой","такая","такие","будут","которых","которому","которой","которым","которыми","the","and","for","with","from","this","that","these","those","into","onto","over","under","after","before","about","have","has","had","will","would","could","should","their","there","they","them","been","being","was","were","are","is","not","but","than","then","when","where","what","which","who","why","how","says","said","saying","announced","reports","report","according","latest","new","more","most","some","many","one","two","first","last","today","yesterday","tomorrow"]);
-const STORY_DUPLICATE_GENERIC=new Set(["germany","росси","украин","европ","герман","москв","берлин","скорая","скор","медик","техник","выезд","полици","поезд","пожар","авари","человек","групп","сообщ","стран","город","област","источ","расслед","дел","заяв","government","police","medical","doctor","ambulance","hospital","train","railway","fire","accident","investigation","report","official","minister","parliament"]);
+const STORY_DUPLICATE_GENERIC=new Set(["germany","росси","украин","европ","герман","москв","берлин","belgorod","донецк","belgorod_region","donetsk_region","житель","мирный","погиб","пострадал","ранен","дрон","бпла","атака","атак","удар","обстрел","скор","медик","техник","выезд","полици","поезд","пожар","авари","человек","групп","сообщ","стран","город","област","источ","расслед","дел","заяв","government","police","medical","doctor","ambulance","hospital","train","railway","fire","accident","investigation","report","official","minister","parliament","drone","attack","killed","injured","resident","civilian"]);
 function storyTokenSet(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е"),result=new Set();
   for(let token of text.match(/[a-zа-я0-9]{2,}/g)||[]) {
@@ -602,14 +603,36 @@ function storyTokenSet(value) {
     else token=token.replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой|а|я|ы|и|е|у|ю|ь)$/u,"");
     if(token.length>=3&&!STORY_DUPLICATE_STOPWORDS.has(token))result.add(token);
   }
-  if(/лжемед|фальшив.{0,24}мед|поддельн.{0,18}мед|fake\s+(?:medic|paramedic)/i.test(text)&&
+  if(/лжемед|фальшив.{0,24}мед|поддельн.{0,18}мед|fake\\s+(?:medic|paramedic)/i.test(text)&&
      /фрг|герман|немец|germany|german/i.test(text)&&
      /скор|выезж|выезд|вызов|ambulance|paramedic/i.test(text)&&
      /свал|утилиз|списан|отход|оборудован|техник|прибор|аппарат|equipment|scrap/i.test(text)) {
     result.add("fake_medics_germany_ambulance_incident");
   }
-  if(/поезд|железнодорож|train|railway/i.test(text)&&/пожар|возгоран|загорел|fire/i.test(text)&&/герман|фрг|germany/i.test(text)&&/\b400\b/.test(text))result.add("germany_train_fire_400");
+  if(/поезд|железнодорож|train|railway/i.test(text)&&/пожар|возгоран|загорел|fire/i.test(text)&&/герман|фрг|germany/i.test(text)&&/\\b400\\b/.test(text))result.add("germany_train_fire_400");
+  if(/хусит|houthis/i.test(text)&&/сауд|saudi/i.test(text)&&/электростан|power\\s+station/i.test(text))result.add("houthis_saudi_powerplants");
+  if(/франц|france/i.test(text)&&/протест|демонстрац|манифест|protest|demonstration/i.test(text)&&/рост.{0,12}цен|стоимост.{0,16}жизн|cost of living|prices?/i.test(text))result.add("france_cost_of_living_protests");
   return result;
+}
+function storyLocationSet(value) {
+  const text=String(value||"").toLowerCase().replace(/ё/g,"е"),out=new Set();
+  const rules=[
+    [/белгород|belgorod/,"belgorod_region"],[/днр|донецк|donetsk/,"donetsk_region"],[/франц|france/,"france"],
+    [/сауд|saudi/,"saudi_arabia"],[/йемен|yemen/,"yemen"],[/герман|фрг|germany/,"germany"],
+    [/украин|ukraine/,"ukraine"],[/росси|russia/,"russia"],[/москв|moscow/,"moscow"],
+    [/петербург|saint petersburg/,"saint_petersburg"],[/израил|israel/,"israel"],[/иран|iran/,"iran"]
+  ];
+  for(const [pattern,place] of rules)if(pattern.test(text))out.add(place);
+  return out;
+}
+function storyOutcome(value) {
+  const text=String(value||"").toLowerCase().replace(/ё/g,"е");
+  const death=/погиб|погибш|убит|скончал|умер|killed|dead|fatalit/i.test(text);
+  const injury=/ранен|пострадал|травм|injur|wounded/i.test(text);
+  if(death&&!injury)return "fatal_only";
+  if(injury&&!death)return "injury_only";
+  if(death&&injury)return "fatal_and_injuries";
+  return "unspecified";
 }
 function storyOverlap(a,b) {
   if(!a.size||!b.size)return {count:0,coverage:0,shared:[]};
@@ -617,14 +640,14 @@ function storyOverlap(a,b) {
   return {count:shared.length,coverage:shared.length/Math.min(a.size,b.size),shared};
 }
 function normalizedStoryUrl(value) {
-  try{const url=new URL(String(value||""));url.hash="";url.search="";return url.toString().replace(/\/$/,"").toLowerCase();}catch{return "";}
+  try{const url=new URL(String(value||""));url.hash="";url.search="";return url.toString().replace(/\\/$/,"").toLowerCase();}catch{return "";}
 }
 function findDuplicateStory(post,candidates) {
   const postTime=new Date(post.posted_at||0).getTime();
-  const title=String(post.headline||String(post.text||"").split(/\r?\n/)[0]||"").trim();
+  const title=String(post.headline||String(post.text||"").split(/\\r?\\n/)[0]||"").trim();
   const body=String(post.summary||post.text||"").slice(0,2500);
-  const tokens=storyTokenSet(title+" "+body+" "+String(post.regions||""));
-  const postUrl=normalizedStoryUrl(post.url);
+  const combined=title+" "+body+" "+String(post.regions||"");
+  const tokens=storyTokenSet(combined),locations=storyLocationSet(post.regions||combined),outcome=storyOutcome(combined),postUrl=normalizedStoryUrl(post.url);
   let best=null;
   for(const candidate of candidates) {
     if(String(candidate.id)===String(post.id))continue;
@@ -632,15 +655,25 @@ function findDuplicateStory(post,candidates) {
     if(Number.isFinite(postTime)&&Number.isFinite(otherTime)&&Math.abs(postTime-otherTime)>5*24*60*60*1000)continue;
     const otherUrl=normalizedStoryUrl(candidate.url);
     if(postUrl&&otherUrl&&postUrl===otherUrl)return {id:candidate.id,score:100,reason:"same_url"};
-    const otherTitle=String(candidate.headline||String(candidate.text||"").split(/\r?\n/)[0]||"").trim();
+    const otherTitle=String(candidate.headline||String(candidate.text||"").split(/\\r?\\n/)[0]||"").trim();
     const otherBody=String(candidate.summary||candidate.text||"").slice(0,2500);
-    const otherTokens=storyTokenSet(otherTitle+" "+otherBody+" "+String(candidate.regions||""));
+    const otherCombined=otherTitle+" "+otherBody+" "+String(candidate.regions||"");
+    const otherTokens=storyTokenSet(otherCombined),otherLocations=storyLocationSet(candidate.regions||otherCombined),otherOutcome=storyOutcome(otherCombined);
     const shared=storyOverlap(tokens,otherTokens);
-    if(shared.shared.includes("fake_medics_germany_ambulance_incident")||shared.shared.includes("germany_train_fire_400"))return {id:candidate.id,score:100,reason:"same_specific_event"};
+    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","france_cost_of_living_protests"];
+    if(specialTags.some(tag=>shared.shared.includes(tag)))return {id:candidate.id,score:100,reason:"same_specific_event"};
+    if(locations.size&&otherLocations.size&&!locations.has([...otherLocations][0])&&![...locations].some(x=>otherLocations.has(x)))continue;
+    if((outcome==="fatal_only"&&otherOutcome==="injury_only")||(outcome==="injury_only"&&otherOutcome==="fatal_only"))continue;
     const titleOverlap=storyOverlap(storyTokenSet(title),storyTokenSet(otherTitle));
     const bodyOverlap=storyOverlap(storyTokenSet(body),storyTokenSet(otherBody));
-    const strong=shared.shared.filter(token=>/^\d{2,}$/.test(token)||(token.length>=7&&!STORY_DUPLICATE_GENERIC.has(token)));
-    const sameStory=shared.count>=4&&strong.length>=1&&(titleOverlap.coverage>=0.38||bodyOverlap.coverage>=0.40||shared.coverage>=0.38);
+    const numbers=shared.shared.filter(token=>/^\\d{2,}$/.test(token));
+    const distinctive=shared.shared.filter(token=>token.length>=7&&!STORY_DUPLICATE_GENERIC.has(token));
+    const titleDistinctive=titleOverlap.shared.filter(token=>token.length>=6&&!STORY_DUPLICATE_GENERIC.has(token));
+    const sameStory=shared.count>=5&&(
+      (numbers.length>=1&&(titleOverlap.coverage>=0.45||bodyOverlap.coverage>=0.55))||
+      (titleDistinctive.length>=2&&titleOverlap.coverage>=0.55)||
+      (bodyOverlap.coverage>=0.72&&distinctive.length>=2)
+    );
     if(sameStory) {
       const score=Math.round(Math.max(titleOverlap.coverage,bodyOverlap.coverage,shared.coverage)*100);
       if(!best||score>best.score)best={id:candidate.id,score,reason:"cross_source_content_similarity"};
