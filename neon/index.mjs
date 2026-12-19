@@ -166,6 +166,28 @@ function extractTelegramVideo(block) {
 function sourceTitle(username) {
   return ({rian_ru:"РИА Новости",tass_agency:"ТАСС",ukrinform_news:"Укрінформ",TheTimesOfIsrael2022:"The Times of Israel",AJENews_Official:"Al Jazeera English",toporlive:"Топор Live",france24_fr:"France 24",france24_en:"France 24 English"})[username] || username;
 }
+function safeTelegraphPageUrl(candidate) {
+  try {
+    const url=new URL(String(candidate||"").trim()),host=url.hostname.toLowerCase();
+    if(url.protocol!=="https:"||url.username||url.password) return null;
+    if(host!=="telegra.ph"&&host!=="graph.org") return null;
+    if(!/^\/[A-Za-z0-9_-]+(?:-[0-9]{2}-[0-9]{2})?\/?$/.test(url.pathname)) return null;
+    url.search="";url.hash="";
+    return url.origin+url.pathname.replace(/\/$/,"");
+  } catch { return null; }
+}
+function extractTelegraphArticleUrl(block) {
+  const source=String(block||"");
+  for(const match of source.matchAll(/<a\b[^>]*>/gi)) {
+    const safe=safeTelegraphPageUrl(htmlAttribute(match[0],"href"));
+    if(safe) return safe;
+  }
+  for(const match of source.matchAll(/https?:\/\/(?:telegra\.ph|graph\.org)\/[A-Za-z0-9_-]+(?:-[0-9]{2}-[0-9]{2})?/gi)) {
+    const safe=safeTelegraphPageUrl(match[0]);
+    if(safe) return safe;
+  }
+  return null;
+}
 function parseTelegramPosts(username, html) {
   const matches = [...html.matchAll(/data-post="([^"\/]+)\/(\d+)"/g)];
   const seen = new Set(), posts = [];
@@ -179,11 +201,11 @@ function parseTelegramPosts(username, html) {
     const end = next>start ? html.lastIndexOf("<div",next) : html.length;
     const block = html.slice(Math.max(0,start),end>start?end:html.length);
     const tm = block.match(/<div\b[^>]*class="[^"]*\btgme_widget_message_text\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-    const text = stripHtml(tm ? tm[1] : "");
+    const text = stripHtml(tm ? tm[1] : "").replace(/https?:\\/\\/(?:telegra\\.ph|graph\\.org)\\/[^\\s]+/gi,"").replace(/(?:telegra\\.ph|graph\\.org)\\/[^\\s]+/gi,"").replace(/[ \\t]+/g," ").trim();
     if (text.length<20) continue;
     const dm = block.match(/<time\b[^>]*datetime="([^"]+)"/i);
     const date = dm ? new Date(dm[1]) : new Date();
-    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block),video_url:extractTelegramVideo(block)});
+    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block),video_url:extractTelegramVideo(block),telegraph_url:extractTelegraphArticleUrl(block)});
   }
   return posts.sort((a,b)=>a.message_id-b.message_id);
 }
@@ -208,7 +230,9 @@ function safeArticleImageUrl(candidate,articleUrl) {
     const sameHost=host===sourceHost||host.endsWith("."+sourceHost);
     const riaCdn=(sourceHost==="ria.ru"||sourceHost.endsWith(".ria.ru"))&&(host==="ria.ru"||host.endsWith(".ria.ru"));
     const telegramCdn=host==="telesco.pe"||host.endsWith(".telesco.pe");
-    if(!sameHost&&!riaCdn&&!telegramCdn) return null;
+    const sourceTelegraph=sourceHost==="telegra.ph"||sourceHost==="graph.org";
+    const telegraphCdn=sourceTelegraph&&(host==="telegra.ph"||host.endsWith(".telegra.ph")||host==="graph.org"||host.endsWith(".graph.org"));
+    if(!sameHost&&!riaCdn&&!telegramCdn&&!telegraphCdn) return null;
     const path=parsed.pathname.toLowerCase();
     if(/(?:logo|avatar|favicon|sprite|pixel|tracking)/i.test(path)) return null;
     if(/\.(?:html?|php|aspx?)$/i.test(path)) return null;
