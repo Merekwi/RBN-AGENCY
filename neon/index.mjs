@@ -115,9 +115,9 @@ function stripHtml(value) {
 }
 function extractTelegramMedia(block) {
   const patterns = [
-    /background-image\\s*:\\s*url\\(\\s*['"]?(https?:\\/\\/[^)'"]+)/i,
-    /<video\\b[^>]*\\bposter=['"](https?:\\/\\/[^'"]+)/i,
-    /<img\\b[^>]*\\bsrc=['"](https?:\\/\\/[^'"]+)/i
+    /background-image\s*:\s*url\(\s*['"]?(https?:\/\/[^)'"]+)/i,
+    /<video\b[^>]*\bposter=['"](https?:\/\/[^'"]+)/i,
+    /<img\b[^>]*\bsrc=['"](https?:\/\/[^'"]+)/i
   ];
   for (const pattern of patterns) {
     const match = String(block||"").match(pattern);
@@ -355,13 +355,13 @@ function formatNews(post,urgent=false) {
   const stamp=htmlEscape(new Date(post.posted_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}));
   const link=htmlEscape(post.url||"");
   return (urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b>")+
-    "\\n\\n<b>"+htmlEscape(post.headline||"Новость")+"</b>"+
-    "\\n\\n"+htmlEscape(post.summary||post.text||"")+
-    (post.why_it_matters?"\\n\\n💡 <b>Почему это важно:</b> "+htmlEscape(post.why_it_matters):"")+
-    "\\n\\n🔎 <b>Источник:</b> <a href=\\""+link+"\\">"+source+"</a>"+
-    "\\n🧾 <b>Проверка:</b> "+evidence+" · уверенность "+certainty+
-    "\\n🕒 <b>Время:</b> "+stamp+
-    "\\n\\n<i>RBN Agency · Новости без домыслов</i>";
+    "\n\n<b>"+htmlEscape(post.headline||"Новость")+"</b>"+
+    "\n\n"+htmlEscape(post.summary||post.text||"")+
+    (post.why_it_matters?"\n\n💡 <b>Почему это важно:</b> "+htmlEscape(post.why_it_matters):"")+
+    "\n\n🔎 <b>Источник:</b> <a href=\\""+link+"\\">"+source+"</a>"+
+    "\n🧾 <b>Проверка:</b> "+evidence+" · уверенность "+certainty+
+    "\n🕒 <b>Время:</b> "+stamp+
+    "\n\n<i>RBN Agency · Новости без домыслов</i>";
 }
 function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
@@ -371,12 +371,12 @@ function formatPhotoCaption(post,urgent=false) {
   const summary=htmlEscape(String(post.summary||post.text||"").slice(0,440));
   const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   return (urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b>")+
-    "\\n\\n<b>"+headline+"</b>\\n\\n"+summary+
-    "\\n\\n🔎 <a href=\\""+link+"\\">Источник: "+source+"</a>"+
-    "\\n🧾 Проверка: "+check+" · "+date;
+    "\n\n<b>"+headline+"</b>\n\n"+summary+
+    "\n\n🔎 <a href=\\""+link+"\\">Источник: "+source+"</a>"+
+    "\n🧾 Проверка: "+check+" · "+date;
 }
 async function sendTelegramPhoto(botToken,chatId,photo,caption) {
-  if (!/^https:\\/\\//i.test(String(photo||""))) throw new Error("Invalid media URL");
+  if (!String(photo||"").startsWith("https://")) throw new Error("Invalid media URL");
   const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendPhoto",{
     method:"POST",headers:{"content-type":"application/json"},
     body:JSON.stringify({chat_id:chatId,photo,caption:String(caption).slice(0,1000),parse_mode:"HTML"}),
