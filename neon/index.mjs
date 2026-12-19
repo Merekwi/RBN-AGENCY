@@ -710,17 +710,32 @@ async function sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mimeType="im
   if(!mime||bytes.byteLength>10*1024*1024) throw new Error("Image payload is invalid or too large");
   const ext=mime==="image/png"?"png":"jpg";
   const safeName=/^[a-z0-9._-]{1,80}$/i.test(filename)?filename:"rbn-photo."+ext;
-  const form=new FormData();
-  form.set("chat_id",String(chatId));
-  form.set("caption",String(caption).slice(0,1000));
-  form.set("parse_mode","HTML");
-  form.set("photo",new Blob([bytes],{type:mime}),safeName);
-  const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendPhoto",{
-    method:"POST",body:form,signal:AbortSignal.timeout(45000),
-  });
-  const data=await response.json().catch(()=>({}));
-  if (!response.ok||!data.ok) throw new Error("Telegram sendPhoto upload failed: "+String(data.description||response.status).slice(0,180));
-  return data.result;
+  const endpoint="https://api.telegram.org/bot"+botToken+"/sendPhoto";
+  for(let attempt=1;attempt<=3;attempt++) {
+    const form=new FormData();
+    form.set("chat_id",String(chatId));
+    form.set("caption",String(caption).slice(0,1000));
+    form.set("parse_mode","HTML");
+    form.set("photo",new Blob([bytes],{type:mime}),safeName);
+    let response,data={};
+    try {
+      response=await fetch(endpoint,{method:"POST",body:form,signal:AbortSignal.timeout(45000)});
+      data=await response.json().catch(()=>({}));
+    } catch(error) {
+      if(attempt>=3) throw new Error("Telegram sendPhoto network error after 3 attempts: "+String(error.message||error).slice(0,160));
+      log("telegram_photo_upload_retry",{attempt,error:String(error.message||error).slice(0,140)});
+      await new Promise(resolve=>setTimeout(resolve,700*attempt));
+      continue;
+    }
+    if(response.ok&&data.ok) return data.result;
+    const description=String(data.description||response.status);
+    const retryable=response.status===429||response.status>=500||/temporar|timeout|fetch failed|bad gateway/i.test(description);
+    if(!retryable||attempt>=3) throw new Error("Telegram sendPhoto upload failed: "+description.slice(0,180));
+    const retryAfter=Number(data?.parameters?.retry_after)||0;
+    log("telegram_photo_upload_retry",{attempt,status:response.status,error:description.slice(0,140)});
+    await new Promise(resolve=>setTimeout(resolve,retryAfter>0?Math.min(5000,retryAfter*1000):700*attempt));
+  }
+  throw new Error("Telegram sendPhoto upload failed after retries");
 }
 function buildNewsImagePrompt(post) {
   const styles=[
