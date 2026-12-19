@@ -726,7 +726,7 @@ function storyOverlap(a,b) {
   return {count:shared.length,coverage:shared.length/Math.min(a.size,b.size),shared};
 }
 function normalizedStoryUrl(value) {
-  try{const url=new URL(String(value||""));url.hash="";url.search="";return url.toString().replace(/\\/$/,"").toLowerCase();}catch{return "";}
+  try{const url=new URL(String(value||""));url.hash="";url.search="";return url.toString().replace(/\/$/,"").toLowerCase();}catch{return "";}
 }
 function findDuplicateStory(post,candidates) {
   const postTime=new Date(post.posted_at||0).getTime();
