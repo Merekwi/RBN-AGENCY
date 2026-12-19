@@ -325,15 +325,15 @@ async function analyzeBatch(apiKey,config) {
   const posts=await query("SELECT id,source,source_title,text,posted_at,url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+MAX_AI_BATCH);
   if (!posts.length) return {analyzed:0,quota:quota.used};
   const safePosts=posts.map(p=>({...p,id:Number(p.id),text:String(p.text||"").slice(0,3500)}));
+  // Reserve quota before calling the provider: failed, timed-out, and malformed replies also consume provider quota.
+  await setQuota(quota.key,quota.used+1);
+  await setRuntime("last_ai_request_at",new Date().toISOString());
   const content=await openRouterChat(apiKey,config.model||DEFAULT_MODEL,[
     {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
     {role:"user",content:analysisPrompt(safePosts)},
   ],9000);
   const result=extractJson(content);
   if (!Array.isArray(result.items)) throw new Error("AI response has no items array");
-  // Count every outbound model request, including malformed or timed-out replies.
-  await setQuota(quota.key,quota.used+1);
-  await setRuntime("last_ai_request_at",new Date().toISOString());
   let analyzed=0;
   const byId=new Map(result.items.map(item=>[Number(item.id),item]));
   for (const post of safePosts) {
