@@ -777,6 +777,9 @@ function storyTokenSet(value) {
   if(/хусит|houthis/i.test(text)&&/сауд|saudi/i.test(text)&&/электростан|power\\s+station/i.test(text))result.add("houthis_saudi_powerplants");
   if(/белгород|belgorod/i.test(text)&&/погиб|убит|killed/i.test(text)&&/(?:fpv|бпла|дрон|drone)/i.test(text)&&/автомобил|машин|car/i.test(text))result.add("belgorod_fpvd_car_fatality");
   if(/франц|france/i.test(text)&&/протест|демонстрац|манифест|protest|demonstration/i.test(text)&&/рост.{0,12}цен|стоимост.{0,16}жизн|cost of living|prices?/i.test(text))result.add("france_cost_of_living_protests");
+  if(/непал|nepal/i.test(text)&&/миротворц|peacekeeper/i.test(text)&&/израил|israel/i.test(text)&&/сир|syria/i.test(text)&&/погиб|гибел|killed|dead/i.test(text))result.add("nepal_israel_syria_peacekeepers_attack");
+  if(/нетаньяху|netanyahu/i.test(text)&&/гади|эйзенкот|eisenkot/i.test(text)&&/тель.?авив|tel.?aviv/i.test(text)&&/митинг|протест|protest|rally/i.test(text))result.add("netanyahu_eisenkot_telaviv_rally");
+  if(/путин|putin/i.test(text)&&/орган.{0,16}безопасност|спецслужб|security services/i.test(text))result.add("putin_security_services_statement");
   return result;
 }
 function storyLocationSet(value) {
@@ -825,7 +828,7 @@ function findDuplicateStory(post,candidates) {
     const otherCombined=otherTitle+" "+otherBody+" "+String(candidate.regions||"");
     const otherTokens=storyTokenSet(otherCombined),otherLocations=storyLocationSet(candidate.regions||otherCombined),otherOutcome=storyOutcome(otherCombined);
     const shared=storyOverlap(tokens,otherTokens);
-    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","france_cost_of_living_protests","belgorod_fpvd_car_fatality"];
+    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","france_cost_of_living_protests","belgorod_fpvd_car_fatality","nepal_israel_syria_peacekeepers_attack","netanyahu_eisenkot_telaviv_rally","putin_security_services_statement"];
     if(specialTags.some(tag=>shared.shared.includes(tag)))return {id:candidate.id,score:100,reason:"same_specific_event"};
     if(locations.size&&otherLocations.size&&!locations.has([...otherLocations][0])&&![...locations].some(x=>otherLocations.has(x)))continue;
     if((outcome==="fatal_only"&&otherOutcome==="injury_only")||(outcome==="injury_only"&&otherOutcome==="fatal_only"))continue;
@@ -1742,12 +1745,32 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
 }
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
   await pruneRecentDuplicates();
-  const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,telegraph_url,telegraph_image_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
+  const pending=await query(`
+    WITH candidate AS (
+      SELECT id FROM public.news_posts
+      WHERE status='urgent_pending'
+      ORDER BY importance DESC,posted_at ASC
+      FOR UPDATE SKIP LOCKED
+      LIMIT 5
+    )
+    UPDATE public.news_posts p SET status='publishing'
+    FROM candidate c
+    WHERE p.id=c.id AND p.status='urgent_pending'
+    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,
+      p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
+      p.corroborating_sources,p.importance,p.regions
+  `);
   let sent=0;
   for (const post of pending) {
-    await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
-    await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
-    sent++;
+    try {
+      await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
+      await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
+      sent++;
+    } catch(error) {
+      await query("UPDATE public.news_posts SET status='urgent_pending' WHERE id=$1 AND status='publishing'",[post.id]);
+      log("urgent_article_requeued",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
+      throw error;
+    }
   }
   return sent;
 }
