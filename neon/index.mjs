@@ -201,7 +201,7 @@ function parseTelegramPosts(username, html) {
     const end = next>start ? html.lastIndexOf("<div",next) : html.length;
     const block = html.slice(Math.max(0,start),end>start?end:html.length);
     const tm = block.match(/<div\b[^>]*class="[^"]*\btgme_widget_message_text\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-    const text = stripHtml(tm ? tm[1] : "").replace(/https?:\\/\\/(?:telegra\\.ph|graph\\.org)\\/[^\\s]+/gi,"").replace(/(?:telegra\\.ph|graph\\.org)\\/[^\\s]+/gi,"").replace(/[ \\t]+/g," ").trim();
+    const text = stripHtml(tm ? tm[1] : "").replace(/https?:\/\/(?:telegra\.ph|graph\.org)\/[^\s]+/gi,"").replace(/(?:telegra\.ph|graph\.org)\/[^\s]+/gi,"").replace(/[ \t]+/g," ").trim();
     if (text.length<20) continue;
     const dm = block.match(/<time\b[^>]*datetime="([^"]+)"/i);
     const date = dm ? new Date(dm[1]) : new Date();
@@ -902,26 +902,29 @@ function formatNews(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const evidence=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   const link=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
+  const sourceMarkup=link?"<a href='"+link+"'>"+source+"</a>":source;
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,220));
+  const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,220));
   const why=String(post.why_it_matters||"").trim();
   return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
     "\n\n<b>"+headline+"</b>"+
     "\n\n"+summary+
     (why?"\n\n<i>"+htmlEscape(why.slice(0,180))+"</i>":"")+
-    "\n\n↗ <a href='"+link+"'>"+source+"</a> · "+evidence+
+    "\n\n↗ "+sourceMarkup+" · "+evidence+
     "\n\n<i>RBN Agency</i>";
 }
 function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const link=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
+  const sourceMarkup=link?"<a href='"+link+"'>"+source+"</a>":source;
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
+  const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
   const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
     "\n\n<b>"+headline+"</b>\n\n"+summary+
-    "\n\n↗ <a href='"+link+"'>"+source+"</a> · "+check;
+    "\n\n↗ "+sourceMarkup+" · "+check;
 }
+
 function detectPhotoMime(bytes,header="") {
   if(!(bytes instanceof Uint8Array)||bytes.length<8000) return null;
   if(bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff) return "image/jpeg";
