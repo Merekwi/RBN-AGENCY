@@ -2092,7 +2092,7 @@ async function handle(request) {
           ? await runPublicationTick()
           : triggerName==="news-collector-1m"
             ? await runCollectionTick()
-            : triggerName==="news-ai-worker-5m"
+            : (triggerName==="news-ai-worker-1m"||triggerName==="news-ai-worker-5m")
               ? await runAiBacklogTick()
               : token && path==="/internal/publish/"+token
                 ? await runPublicationTick()
@@ -2124,7 +2124,7 @@ async function handle(request) {
   if (path==="/"||path==="/setup") return new Response(setupHtml(),{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store"}});
   if (path==="/health") {
     try {await query("SELECT 1 AS ok");const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
-      return json({ok:true,database:true,service:APP_NAME,version:"2.2.0",counts:Object.fromEntries(rows.map(r=>[r.status,Number(r.count)]))});}
+      return json({ok:true,database:true,service:APP_NAME,version:"2.3.0",counts:Object.fromEntries(rows.map(r=>[r.status,Number(r.count)]))});}
     catch(error){return json({ok:false,error:String(error.message||error).slice(0,180)},503);}
   }
   if (path==="/api/login"&&request.method==="POST") {
