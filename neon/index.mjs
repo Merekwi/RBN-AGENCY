@@ -478,6 +478,8 @@ async function handle(request) {
   let path=String(url.pathname||"/");
   while (path.length>1 && path.endsWith("/")) path=path.slice(0,-1);
   const neonInvocationId=request.headers.get("x-neon-trigger-invocation-id") || "";
+  const loggedPath=path.startsWith("/internal/")?"/internal/[redacted]":path;
+  log("request_received",{method:request.method,path:loggedPath,triggerHeaderPresent:Boolean(neonInvocationId),contentType:request.headers.get("content-type")||null});
   if (request.method==="POST" && neonInvocationId) {
     let envelope={};
     try { envelope=await request.clone().json(); } catch {}
