@@ -722,7 +722,7 @@ function analysisPrompt(posts) {
     "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Сохраняй написание имён, официальных названий, брендов и общепринятых аббревиатур, но весь остальной текст должен быть русским. Не добавляй и не меняй факты.",
     "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean). Не пропускай id.",
     "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов.",
-    "ДЛИНА: summary — 1-2 коротких предложения, обычно 180-320 символов, жёсткий максимум 420 символов. Сразу сообщай суть: кто, что сделал или произошло, где и когда, если известно. Не добавляй длинную предысторию, общие рассуждения, повторы заголовка и фразы ради объёма. why_it_matters — необязательная дополнительная мысль, максимум одно короткое предложение до 130 символов; оставляй пустой строкой, если она ничего конкретного не добавляет.",
+    "ДЛИНА: summary — обычно одно короткое предложение на 110-220 символов, максимум 280. Для сложного события допустимы два предложения, но не ради объёма. Сразу сообщай суть и 1-2 важные детали. Убирай предысторию, повторы заголовка и общие фразы. why_it_matters — необязательная дополнительная мысль до 95 символов; оставляй пустым, если она ничего нового не добавляет.",
     "САМОЕ ВАЖНОЕ: заголовок не является содержанием новости. summary обязан раскрыть сам факт и ответить на главный вопрос заголовка. Если заголовок спрашивает «сохранится ли», «что произошло», «почему» или «когда», в summary дай конкретный ответ из текста сообщения: прогноз, решение, результат, цифры, сроки, место, участников или последствия — если они есть в источнике. Не пиши «синоптик рассказал/прокомментировал», когда в источнике есть сам прогноз.",
     "ПРОВЕРКА ПОЛНОТЫ: summary не должен повторять заголовок другими словами. Он должен добавлять минимум две конкретные детали из исходного текста. Если исходник содержит только заголовок или не даёт ответа на главный вопрос, не додумывай: выставь should_publish=false и is_news=false, чтобы не публиковать пустую карточку. Не заполняй пробелы общими фразами.",
     "why_it_matters оставляй пустым, если нет реального конкретного последствия. Запрещены автоматические выводы вроде «помогает планировать безопасность», «свидетельствует о напряжённости» и «может повлиять на ситуацию», если источник прямо не даёт основания для такого вывода.",
@@ -999,28 +999,57 @@ function stripTelegraphLinks(value) {
     .replace(/(?:www\.)?(?:telegra\.ph|graph\.org)\/[^\s<>"']*/gi,"")
     .replace(/\s+([,.;!?])/g,"$1").replace(/\s{2,}/g," ").trim();
 }
+function editorialTopicStyle(topic,headline="",summary="") {
+  const normalized=normalizeNewsTopic(topic,headline,summary);
+  const icons={
+    "Происшествия":"🚨","Политика":"🏛️","Экономика и бизнес":"📊","Спорт":"🏅",
+    "Культура":"🎭","Наука и технологии":"🔬","Транспорт":"🚆","Погода":"🌦️",
+    "Образование":"🎓","Здоровье":"🩺","Право и суды":"⚖️","Общество":"👥"
+  };
+  return {topic:normalized,label:normalized.toLocaleUpperCase("ru-RU"),icon:icons[normalized]||"📰"};
+}
+function compactEditorialText(value,maxLength) {
+  const text=stripTelegraphLinks(value).replace(/\\s+/g," ").trim();
+  if(text.length<=maxLength) return text;
+  const candidate=text.slice(0,maxLength+1);
+  const boundary=candidate.lastIndexOf(" ");
+  const cut=boundary>=Math.floor(maxLength*0.68)?candidate.slice(0,boundary):text.slice(0,maxLength-1);
+  return cut.replace(/[\\s,;:—-]+$/,"")+"…";
+}
+function editorialContextIsDistinct(context,headline,summary) {
+  const contextWords=[...new Set(meaningfulWords(context).filter(word=>word.length>3))];
+  if(contextWords.length<3) return false;
+  const mainWords=new Set(meaningfulWords(headline+" "+summary).filter(word=>word.length>3));
+  const overlap=contextWords.filter(word=>mainWords.has(word)).length/contextWords.length;
+  return overlap<0.62;
+}
 function formatEditorialArticle(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const sourceUrl=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
-  const sourceMarkup=sourceUrl?"<a href='"+sourceUrl+"'>"+source+"</a>":source;
-  const headline=htmlEscape(stripTelegraphLinks(post.headline||"Новость").replace(/\s+/g," ").trim().slice(0,165));
-  const summary=htmlEscape(stripTelegraphLinks(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,285));
-  const context=htmlEscape(stripTelegraphLinks(post.why_it_matters||"").replace(/\s+/g," ").trim().slice(0,155));
-  const topic=String(post.topic||"").trim();
-  const region=String(post.regions||"").replace(/\s+/g," ").trim().slice(0,90);
-  const label=htmlEscape(normalizeNewsTopic(topic,post.headline,post.summary).toLocaleUpperCase("ru-RU"));
-  const evidence=Number(post.corroborating_sources)>1
-    ? "сопоставлено сообщений: "+Number(post.corroborating_sources)
-    : "один источник";
+  const headlineText=compactEditorialText(post.headline||"Новость",150);
+  const summaryText=compactEditorialText(post.summary||post.text||"",245);
+  const contextText=compactEditorialText(post.why_it_matters||"",100);
+  const headline=htmlEscape(headlineText);
+  const summary=htmlEscape(summaryText);
+  const context=htmlEscape(contextText);
+  const style=editorialTopicStyle(post.topic,headlineText,summaryText);
+  const mainText=(headlineText+" "+summaryText).toLocaleLowerCase("ru-RU");
+  const region=compactEditorialText(post.regions||"",75);
+  const regionParts=region.split(/[,;|]/).map(part=>part.trim().toLocaleLowerCase("ru-RU")).filter(part=>part.length>2);
+  const regionAlreadyNamed=regionParts.some(part=>mainText.includes(part));
+  const showRegion=region&&!regionAlreadyNamed;
+  const showContext=context&&editorialContextIsDistinct(contextText,headlineText,summaryText);
+  const header=urgent
+    ? "🚨 <b>RBN · СРОЧНО</b>  /  "+style.icon+" <i>"+htmlEscape(style.label)+"</i>"
+    : style.icon+" <b>RBN AGENCY</b>  /  <i>"+htmlEscape(style.label)+"</i>";
+  const sourceLine=sourceUrl?"↗ <a href='"+sourceUrl+"'>"+source+"</a>":"↗ "+source;
   const lines=[
-    urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b> · <i>"+label+"</i>",
+    header,
     "<b>"+headline+"</b>",
     summary,
-    context?"💡 <i>"+context+"</i>":"",
-    region?"📍 "+htmlEscape(region):"",
-    "━━━━━━━━━━━━━━",
-    "Источник: "+sourceMarkup+" · "+evidence,
-    "<i>RBN Agency</i>"
+    showContext?"💡 <i>"+context+"</i>":"",
+    showRegion?"📍 "+htmlEscape(region):"",
+    sourceLine
   ];
   return lines.filter(Boolean).join("\n\n");
 }
@@ -1713,32 +1742,27 @@ function formatDailyRoundup(posts,dateKey) {
     timeZone:"Europe/Moscow",day:"numeric",month:"long",year:"numeric"
   }).format(start);
   const lines=[
-    "🌙 <b>RBN AGENCY</b>  /  <b>ГЛАВНОЕ ЗА ДЕНЬ</b>",
+    "🌙 <b>RBN · ИТОГИ ДНЯ</b>",
     "<i>"+htmlEscape(dateLabel)+" · Москва</i>",
-    "",
-    "━━━━━━━━━━━━━━━━━━"
+    "──────────────"
   ];
   for(let i=0;i<posts.length;i++) {
     const post=posts[i];
-    const headline=htmlEscape(String(post.headline||"Новость").replace(/\s+/g," ").trim().slice(0,135));
-    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,220));
-    const topic=post.topic?"<i>"+htmlEscape(String(post.topic).slice(0,65))+"</i>":"";
-    const region=post.regions?"📍 "+htmlEscape(String(post.regions).slice(0,75)):"";
+    const headlineText=compactEditorialText(post.headline||"Новость",130);
+    const summaryText=compactEditorialText(post.summary||post.text||"",175);
+    const style=editorialTopicStyle(post.topic,headlineText,summaryText);
     const source=isTelegraphPageUrl(post.url)?"":(post.url?"<a href='"+htmlEscape(post.url)+"'>"+htmlEscape(post.source_title||post.source||"Источник")+"</a>":"");
     lines.push("");
-    lines.push("<b>"+(i+1)+". "+headline+"</b>");
-    if(topic) lines.push(topic);
-    if(summary) lines.push(summary);
-    if(region) lines.push(region);
-    if(source) lines.push("Источник: "+source);
-    if(post.why_it_matters&&i<4) lines.push("💡 "+htmlEscape(String(post.why_it_matters).slice(0,105)));
+    lines.push(style.icon+" <i>"+htmlEscape(style.label)+"</i>");
+    lines.push("<b>"+(i+1)+". "+htmlEscape(headlineText)+"</b>");
+    if(summaryText) lines.push(htmlEscape(summaryText));
+    if(source) lines.push("↗ "+source);
   }
   lines.push("");
-  lines.push("━━━━━━━━━━━━━━━━━━");
-  lines.push("<i>Редакционная сводка RBN Agency по публикациям отслеживаемых источников. Заявления сторон обозначены как заявления; несколько публикаций не считаются независимым подтверждением автоматически.</i>");
+  lines.push("──────────────");
+  lines.push("<i>RBN Agency · коротко о главном</i>");
   return lines.join("\n").slice(0,3900);
 }
-
 async function runPinnedTest() {
   const already=await getRuntime("manual_pin_test_at");
   if(already) return {ok:true,alreadyPublished:true,messageId:Number(await getRuntime("manual_pin_test_message_id"))||null};
