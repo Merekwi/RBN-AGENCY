@@ -621,24 +621,51 @@ function formatPhotoCaption(post,urgent=false) {
     "\n\n<b>"+headline+"</b>\n\n"+summary+
     "\n\n↗ <a href='"+link+"'>"+source+"</a> · "+check;
 }
-async function sendTelegramPhoto(botToken,chatId,photo,caption) {
-  if (!String(photo||"").startsWith("https://")) throw new Error("Invalid media URL");
-  const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendPhoto",{
-    method:"POST",headers:{"content-type":"application/json"},
-    body:JSON.stringify({chat_id:chatId,photo,caption:String(caption).slice(0,1000),parse_mode:"HTML"}),
-    signal:AbortSignal.timeout(30000),
-  });
-  const data=await response.json().catch(()=>({}));
-  if (!response.ok||!data.ok) throw new Error("Telegram sendPhoto failed: "+String(data.description||response.status).slice(0,180));
-  return data.result;
+function detectPhotoMime(bytes,header="") {
+  if(!(bytes instanceof Uint8Array)||bytes.length<8000) return null;
+  if(bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff) return "image/jpeg";
+  if(bytes.length>8&&bytes[0]===0x89&&bytes[1]===0x50&&bytes[2]===0x4e&&bytes[3]===0x47&&bytes[4]===0x0d&&bytes[5]===0x0a&&bytes[6]===0x1a&&bytes[7]===0x0a) return "image/png";
+  const declared=String(header||"").split(";")[0].trim().toLowerCase();
+  if(declared==="image/jpeg"||declared==="image/png") return declared;
+  return null;
 }
-async function sendTelegramPhotoBytes(botToken,chatId,bytes,caption) {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength<8000) throw new Error("Generated image is empty or too small");
+async function sendTelegramPhoto(botToken,chatId,photo,caption) {
+  let parsed;
+  try{parsed=new URL(String(photo||""));}catch{throw new Error("Invalid photo URL");}
+  if(parsed.protocol!=="https:"||parsed.username||parsed.password) throw new Error("Photo URL must be HTTPS");
+  const host=parsed.hostname.toLowerCase();
+  const allowed=host==="upload.wikimedia.org"||host==="telesco.pe"||host.endsWith(".telesco.pe")||host==="ria.ru"||host.endsWith(".ria.ru");
+  if(!allowed) throw new Error("Photo host is not in the RBN image allowlist");
+  const response=await fetch(parsed.toString(),{
+    headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.4; source image fetch)","accept":"image/jpeg,image/png,image/*;q=0.9,*/*;q=0.5"},
+    redirect:"follow",
+    signal:AbortSignal.timeout(25000),
+  });
+  if(!response.ok) throw new Error("Source image download HTTP "+response.status);
+  const finalUrl=new URL(response.url||parsed.toString());
+  const finalHost=finalUrl.hostname.toLowerCase();
+  if(finalUrl.protocol!=="https:"||!(finalHost==="upload.wikimedia.org"||finalHost==="telesco.pe"||finalHost.endsWith(".telesco.pe")||finalHost==="ria.ru"||finalHost.endsWith(".ria.ru"))) {
+    throw new Error("Photo redirected to an unapproved host");
+  }
+  const declared=String(response.headers.get("content-type")||"").toLowerCase();
+  const bytes=new Uint8Array(await response.arrayBuffer());
+  if(bytes.byteLength>10*1024*1024) throw new Error("Source photo is larger than Telegram's 10 MB photo limit");
+  const mime=detectPhotoMime(bytes,declared);
+  if(!mime) throw new Error("Source URL did not return a valid JPEG or PNG image (content-type: "+declared.slice(0,60)+")");
+  const filename=mime==="image/png"?"rbn-source-photo.png":"rbn-source-photo.jpg";
+  log("source_image_downloaded",{host:finalHost,bytes:bytes.byteLength,mime});
+  return sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mime,filename);
+}
+async function sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mimeType="image/jpeg",filename="rbn-photo.jpg") {
+  const mime=detectPhotoMime(bytes,mimeType);
+  if(!mime||bytes.byteLength>10*1024*1024) throw new Error("Image payload is invalid or too large");
+  const ext=mime==="image/png"?"png":"jpg";
+  const safeName=/^[a-z0-9._-]{1,80}$/i.test(filename)?filename:"rbn-photo."+ext;
   const form=new FormData();
   form.set("chat_id",String(chatId));
   form.set("caption",String(caption).slice(0,1000));
   form.set("parse_mode","HTML");
-  form.set("photo",new Blob([bytes],{type:"image/jpeg"}),"rbn-ai-illustration.jpg");
+  form.set("photo",new Blob([bytes],{type:mime}),safeName);
   const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendPhoto",{
     method:"POST",body:form,signal:AbortSignal.timeout(45000),
   });
@@ -908,22 +935,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});
     }
   }
-  if(cloudflareCredentials?.cloudflareApiToken&&cloudflareCredentials?.cloudflareAccountId) {
-    try {
-      const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
-      if(generated) {
-        try {
-          await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent));
-          log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),quota:generated.quota});
-          return true;
-        } catch(error) {
-          log("cloudflare_news_image_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
-        }
-      }
-    } catch(error) {
-      log("cloudflare_news_image_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,220)});
-    }
-  }
+  log("cloudflare_news_image_fallback_disabled",{postId:Number(post.id),reason:"real_photo_pipeline_verification"});
   log("news_published_without_image",{source:post.source,postId:Number(post.id)});
   await sendTelegram(botToken,targetChannel,formatNews(post,urgent));
   return true;
