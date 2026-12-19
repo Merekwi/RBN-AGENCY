@@ -743,11 +743,47 @@ function commonsCaptureDate(metadata) {
   const match=raw.match(/^(\d{4})[:\-](\d{2})[:\-](\d{2})/);
   return match?match[1]+"-"+match[2]+"-"+match[3]:null;
 }
+function commonsSemanticTokens(value) {
+  const text=String(value||"").toLowerCase().replace(/ё/g,"е");
+  const rules=[
+    [/гололед|ледян|снег|мороз|метел|погод|синоптик/,"ice winter snow weather road"],
+    [/пожар|возгоран|горел|дым/,"fire smoke building"],
+    [/дтп|авари|столкнов|сбил|наезд|поезд|железнодорож|самолет|самолет|авиац/,"traffic accident railway train airplane"],
+    [/дрон|бпла|беспилот|квадрокоптер/,"drone unmanned aircraft"],
+    [/взрыв|обстрел|удар|ракет|атак|бомбард|войн|военн/,"military conflict missile strike"],
+    [/протест|митинг|демонстрац|забастов/,"protest demonstration"],
+    [/выбор|президент|парламент|депутат|министр|правительств|политик/,"election parliament government"],
+    [/хакер|троян|вирус|уязвим|кибер|сбой|мессенджер|приложен/,"cybersecurity computer smartphone"],
+    [/футбол|хоккей|баскетбол|теннис|матч|спорт|гол|клуб|команд/,"football soccer hockey sport match"],
+    [/москв/,"Moscow"],
+    [/петербург|санкт.?петербург/,"Saint Petersburg"],
+    [/брянск/,"Bryansk"],
+    [/запорож/,"Zaporizhzhia"],
+    [/париж/,"Paris"],
+    [/берлин/,"Berlin"],
+    [/франц/,"France"],
+    [/герман|фрг/,"Germany"],
+    [/чех/,"Czech Republic"],
+    [/эстон/,"Estonia"],
+    [/украин/,"Ukraine"],
+    [/росси/,"Russia"],
+    [/америк|сша|соединенн.?штат/,"United States"],
+    [/израил/,"Israel"],
+    [/иран/,"Iran"],
+    [/китай|пекин/,"China Beijing"],
+    [/турци|стамбул/,"Turkey Istanbul"]
+  ];
+  const out=[];
+  for(const [pattern,terms] of rules) if(pattern.test(text)) for(const token of terms.split(" ")) if(!out.includes(token.toLowerCase())) out.push(token.toLowerCase());
+  return out;
+}
 function imageCandidateScore(post,page,metadata) {
-  const headlineTokens=imageSearchTokens(post.headline||"",8);
-  const topicTokens=imageSearchTokens(String(post.topic||"")+" "+String(post.regions||""),8);
-  const contextTokens=imageSearchTokens(post.summary||post.text||"",12);
-  const core=[...new Set([...headlineTokens,...topicTokens,...contextTokens])].slice(0,16);
+  const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",8),...commonsSemanticTokens(post.headline||"")])].slice(0,14);
+  const topicText=String(post.topic||"")+" "+String(post.regions||"");
+  const topicTokens=[...new Set([...imageSearchTokens(topicText,8),...commonsSemanticTokens(topicText)])].slice(0,12);
+  const contextText=String(post.summary||post.text||"");
+  const contextTokens=[...new Set([...imageSearchTokens(contextText,12),...commonsSemanticTokens(contextText)])].slice(0,14);
+  const core=[...new Set([...headlineTokens,...topicTokens,...contextTokens])].slice(0,20);
   if(core.length<2) return null;
   const description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
@@ -768,7 +804,8 @@ async function findWikimediaNewsPhoto(post) {
   const headline=imageSearchTokens(post.headline||"",6);
   const topical=imageSearchTokens(String(post.topic||"")+" "+String(post.regions||""),4);
   const context=imageSearchTokens(post.summary||post.text||"",3);
-  const searchTerms=[...new Set([...headline.slice(0,5),...topical.slice(0,3),...context.slice(0,2)])].slice(0,8);
+  const translated=commonsSemanticTokens(String(post.headline||"")+" "+String(post.topic||"")+" "+String(post.regions||""));
+  const searchTerms=[...new Set([...translated,...headline.slice(0,4),...topical.slice(0,2),...context.slice(0,1)])].slice(0,8);
   if(searchTerms.length<2) return null;
   const search=encodeURIComponent("filetype:bitmap "+searchTerms.join(" "));
   const url=COMMONS_API+"?action=query&generator=search&gsrsearch="+search+"&gsrnamespace=6&gsrlimit=12&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1280&cllimit=12&format=json&formatversion=2";
