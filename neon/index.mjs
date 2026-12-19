@@ -653,23 +653,16 @@ function hasSubstantiveRiaBody(text) {
   return rest.length>=65&&!repeatsSourceHeadline(first,rest);
 }
 function isNonRussianEditorialItem(item) {
-  const fields=[
-    {value:item?.headline,min:12},
-    {value:item?.summary,min:28},
-    {value:item?.why_it_matters,min:24},
-    {value:item?.topic,min:6},
-    {value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:8},
-    {value:item?.claims,min:28},
-    {value:item?.uncertainties,min:28}
-  ];
-  return fields.some(field=>{
-    const value=String(field.value||"");
-    const letters=value.match(/\p{L}/gu)||[];
-    if(letters.length<field.min) return false;
-    const cyrillic=value.match(/\p{Script=Cyrillic}/gu)||[];
-    const latin=value.match(/\p{Script=Latin}/gu)||[];
-    return latin.length>=field.min&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
-  });
+  const editorialText=[
+    item?.headline,item?.summary,item?.why_it_matters,item?.topic,
+    Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,
+    item?.claims,item?.uncertainties
+  ].filter(Boolean).join(" ");
+  const letters=editorialText.match(/\p{L}/gu)||[];
+  if(letters.length<45) return false;
+  const cyrillic=editorialText.match(/\p{Script=Cyrillic}/gu)||[];
+  const latin=editorialText.match(/\p{Script=Latin}/gu)||[];
+  return latin.length>=45&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
 }
 
 function analysisPrompt(posts) {
@@ -1820,16 +1813,6 @@ async function scheduleQueuedPosts() {
 
 async function runPublicationTick() {
   await pruneRecentDuplicates();
-  const pendingLanguageRows=await query("SELECT id,headline,summary,why_it_matters,topic,regions,claims,uncertainties FROM public.news_posts WHERE status='scheduled' ORDER BY scheduled_at ASC NULLS LAST,id ASC");
-  let requeuedForTranslation=0;
-  for(const pending of pendingLanguageRows) {
-    if(!isNonRussianEditorialItem(pending)) continue;
-    const changed=await query("UPDATE public.news_posts SET status='new',importance=NULL,topic=NULL,regions=NULL,urgency='normal',headline=NULL,summary=NULL,why_it_matters=NULL,certainty=NULL,corroborating_sources=1,claims=NULL,uncertainties=NULL,verification_status=NULL,verification_summary=NULL,scheduled_at=NULL WHERE id=$1 AND status='scheduled' RETURNING id",[pending.id]);
-    if(changed.length) {
-      requeuedForTranslation++;
-      log("non_russian_article_requeued_for_translation",{postId:Number(pending.id)});
-    }
-  }
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
   const dueRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='scheduled' AND scheduled_at<=now()");
@@ -1846,7 +1829,7 @@ async function runPublicationTick() {
     FROM candidate c WHERE p.id=c.id
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
   \`,[batchLimit]);
-  if(!claimed.length) return {published:0,waiting:true,dueCount,requeuedForTranslation};
+  if(!claimed.length) return {published:0,waiting:true,dueCount};
   let sent=0;
   const interPostDelayMs=dueCount>=9?5000:8000;
   for(let index=0;index<claimed.length;index++) {
@@ -1865,7 +1848,7 @@ async function runPublicationTick() {
       break;
     }
   }
-  return {published:sent,waiting:sent===0,dueCount,batchLimit,claimed:claimed.length,requeuedForTranslation};
+  return {published:sent,waiting:sent===0,dueCount,batchLimit,claimed:claimed.length};
 }
 
 async function acquireLock() {
