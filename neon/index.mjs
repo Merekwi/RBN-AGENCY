@@ -1009,12 +1009,12 @@ function editorialTopicStyle(topic,headline="",summary="") {
   return {topic:normalized,label:normalized.toLocaleUpperCase("ru-RU"),icon:icons[normalized]||"📰"};
 }
 function compactEditorialText(value,maxLength) {
-  const text=stripTelegraphLinks(value).replace(/\\s+/g," ").trim();
+  const text=stripTelegraphLinks(value).replace(/\s+/g," ").trim();
   if(text.length<=maxLength) return text;
   const candidate=text.slice(0,maxLength+1);
   const boundary=candidate.lastIndexOf(" ");
   const cut=boundary>=Math.floor(maxLength*0.68)?candidate.slice(0,boundary):text.slice(0,maxLength-1);
-  return cut.replace(/[\\s,;:—-]+$/,"")+"…";
+  return cut.replace(/[\s,;:—-]+$/,"")+"…";
 }
 function editorialContextIsDistinct(context,headline,summary) {
   const contextWords=[...new Set(meaningfulWords(context).filter(word=>word.length>3))];
