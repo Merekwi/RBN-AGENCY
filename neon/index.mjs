@@ -631,6 +631,21 @@ async function sendTelegram(botToken,chatId,text) {
   if (!response.ok||!data.ok) throw new Error("Telegram sendMessage failed: "+String(data.description||response.status).slice(0,200));
   return data.result;
 }
+async function telegramMethod(botToken,method,payload) {
+  const response=await fetch("https://api.telegram.org/bot"+botToken+"/"+method,{
+    method:"POST",headers:{"content-type":"application/json"},
+    body:JSON.stringify(payload),signal:AbortSignal.timeout(30000),
+  });
+  const data=await response.json().catch(()=>({}));
+  if(!response.ok||!data.ok) throw new Error("Telegram "+method+" failed: "+String(data.description||response.status).slice(0,220));
+  return data.result;
+}
+async function pinTelegramMessage(botToken,chatId,messageId) {
+  return telegramMethod(botToken,"pinChatMessage",{chat_id:chatId,message_id:Number(messageId),disable_notification:true});
+}
+async function unpinTelegramMessage(botToken,chatId,messageId) {
+  return telegramMethod(botToken,"unpinChatMessage",{chat_id:chatId,message_id:Number(messageId)});
+}
 function formatNews(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const evidence=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
@@ -990,7 +1005,22 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});
     }
   }
-  log("cloudflare_news_image_fallback_disabled",{postId:Number(post.id),reason:"real_photo_pipeline_verification"});
+  if(cloudflareCredentials?.cloudflareApiToken&&cloudflareCredentials?.cloudflareAccountId) {
+    try {
+      const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
+      if(generated?.bytes) {
+        const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
+        const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
+        await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent),mime,filename);
+        log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota});
+        return true;
+      }
+    } catch(error) {
+      log("cloudflare_news_image_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
+    }
+  } else {
+    log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
+  }
   log("news_published_without_image",{source:post.source,postId:Number(post.id)});
   await sendTelegram(botToken,targetChannel,formatNews(post,urgent));
   return true;
@@ -1040,6 +1070,100 @@ async function publishDigestIfDue(config,credentials) {
   log("digest_cards_published",{count:sent,withMedia:posts.filter(p=>p.media_url).length,intervalMinutes});
   return sent;
 }
+function amsterdamParts(date=new Date()) {
+  const parts=new Intl.DateTimeFormat("en-GB",{
+    timeZone:"Europe/Amsterdam",year:"numeric",month:"2-digit",day:"2-digit",
+    hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"
+  }).formatToParts(date);
+  const values=Object.fromEntries(parts.filter(part=>part.type!=="literal").map(part=>[part.type,Number(part.value)]));
+  return values;
+}
+function amsterdamLocalToUtc(dateKey,hour=0,minute=0) {
+  const [year,month,day]=String(dateKey).split("-").map(Number);
+  const target=Date.UTC(year,month-1,day,hour,minute,0);
+  let guess=target;
+  for(let i=0;i<4;i++) {
+    const parts=amsterdamParts(new Date(guess));
+    const represented=Date.UTC(parts.year,parts.month-1,parts.day,parts.hour,parts.minute,parts.second);
+    guess+=target-represented;
+  }
+  return new Date(guess);
+}
+function formatDailyRoundup(posts,dateKey) {
+  const start=amsterdamLocalToUtc(dateKey,0,0);
+  const dateLabel=new Intl.DateTimeFormat("ru-RU",{
+    timeZone:"Europe/Amsterdam",day:"numeric",month:"long",year:"numeric"
+  }).format(start);
+  const lines=[
+    "🌙 <b>RBN AGENCY · ГЛАВНОЕ ЗА ДЕНЬ</b>",
+    "<i>"+htmlEscape(dateLabel)+"</i>",
+    "",
+    "Самые важные события дня"
+  ];
+  for(let i=0;i<posts.length;i++) {
+    const post=posts[i];
+    const headline=htmlEscape(String(post.headline||"Новость").slice(0,150));
+    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\\s+/g," ").trim().slice(0,260));
+    lines.push("");
+    lines.push("<b>"+(i+1)+". "+headline+"</b>");
+    if(summary) lines.push(summary);
+    if(post.url) lines.push("<a href='"+htmlEscape(post.url)+"'>"+htmlEscape(post.source_title||post.source||"Источник")+"</a>");
+  }
+  lines.push("");
+  lines.push("<i>Редакционная сводка по публикациям отслеживаемых источников. Заявления сторон обозначены как заявления; наличие нескольких публикаций само по себе не означает независимое подтверждение.</i>");
+  return lines.join("\\n").slice(0,3900);
+}
+async function runDailyDigest() {
+  const now=new Date(),local=amsterdamParts(now);
+  if(local.hour!==22) return {ok:true,skipped:"outside_amsterdam_22",localHour:local.hour};
+  const dateKey=[local.year,String(local.month).padStart(2,"0"),String(local.day).padStart(2,"0")].join("-");
+  if(await getRuntime("daily_digest_date")===dateKey) return {ok:true,alreadyPublished:true,date:dateKey};
+  const row=await getConfig(),config=row.public_config||{},credentials=getCredentials(decryptSecrets(row.encrypted_secrets));
+  if(!credentials.botToken||!config.target_channel) throw new Error("Daily digest requires a Telegram bot and target channel");
+  const chatId=String(config.target_channel);
+  let pending=null;
+  try {pending=JSON.parse(await getRuntime("daily_digest_pending")||"null");} catch {}
+  let message=null;
+  if(pending?.date===dateKey&&String(pending.chatId)===chatId&&Number(pending.messageId)>0) {
+    message={message_id:Number(pending.messageId)};
+  } else {
+    const dayStart=amsterdamLocalToUtc(dateKey,0,0);
+    const posts=await query(
+      "SELECT id,source,source_title,url,posted_at,headline,summary,why_it_matters,importance,corroborating_sources " +
+      "FROM public.news_posts WHERE status='published' AND published_at IS NOT NULL AND posted_at >= $1 AND posted_at < $2 " +
+      "AND headline IS NOT NULL AND COALESCE(importance,0)>=2 " +
+      "ORDER BY importance DESC NULLS LAST,corroborating_sources DESC,posted_at DESC LIMIT 10",
+      [dayStart.toISOString(),now.toISOString()]
+    );
+    if(!posts.length) {
+      log("daily_digest_no_stories",{date:dateKey,dayStart:dayStart.toISOString()});
+      return {ok:true,waitingForStories:true,date:dateKey};
+    }
+    const text=formatDailyRoundup(posts,dateKey);
+    message=await sendTelegram(credentials.botToken,chatId,text);
+    await setRuntime("daily_digest_pending",JSON.stringify({date:dateKey,chatId,messageId:message.message_id,storyCount:posts.length}));
+    log("daily_digest_message_sent",{date:dateKey,messageId:message.message_id,stories:posts.length});
+  }
+  try {
+    await pinTelegramMessage(credentials.botToken,chatId,message.message_id);
+  } catch(error) {
+    log("daily_digest_pin_failed",{date:dateKey,messageId:message.message_id,error:String(error.message||error).slice(0,200)});
+    return {ok:false,published:true,pinned:false,date:dateKey,messageId:message.message_id,error:String(error.message||error).slice(0,200)};
+  }
+  const oldMessageId=await getRuntime("daily_digest_pinned_message_id");
+  const oldChatId=await getRuntime("daily_digest_pinned_chat_id");
+  if(oldMessageId&&oldChatId&&String(oldChatId)===chatId&&Number(oldMessageId)!==Number(message.message_id)) {
+    try {await unpinTelegramMessage(credentials.botToken,chatId,oldMessageId);}
+    catch(error) {log("daily_digest_previous_unpin_failed",{messageId:Number(oldMessageId),error:String(error.message||error).slice(0,160)});}
+  }
+  await setRuntime("daily_digest_pinned_message_id",String(message.message_id));
+  await setRuntime("daily_digest_pinned_chat_id",chatId);
+  await setRuntime("daily_digest_date",dateKey);
+  await setRuntime("daily_digest_pending","");
+  log("daily_digest_published_and_pinned",{date:dateKey,messageId:Number(message.message_id)});
+  return {ok:true,published:true,pinned:true,date:dateKey,messageId:Number(message.message_id)};
+}
+
 async function scheduleQueuedPosts() {
   const rows=await query(`
     WITH base AS (
@@ -1282,7 +1406,7 @@ async function diagnostic() {
   }
   log("diagnostic_complete",report);return report;
 }
-function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Резервная модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал новостных карточек, минуты</label><input id=\"digest_interval_minutes\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div><form id=\"cloudflareSettings\"><h2 style=\"margin-top:24px\">Фотографии и ИИ-иллюстрации</h2><label>Cloudflare Account ID</label><input id=\"cfAccountId\" autocomplete=\"off\" placeholder=\"32 символа\"><label>Cloudflare Workers AI API Token</label><input id=\"cfApiToken\" type=\"password\" autocomplete=\"off\" placeholder=\"Вставь API Token\"><p class=\"hint\">Приоритет: фото исходной публикации → проверенное фото Wikimedia Commons → текст без картинки. Все исходные фото скачиваются сервером RBN и загружаются в Telegram файлом: Telegram Bot API не всегда может самостоятельно получить внешнюю ссылку. Фото Commons публикуются только со свободной лицензией и с атрибуцией, когда она обязательна. ИИ-изображения временно отключены, пока проверяется доставка настоящих фотографий.</p><button class=\"btn\" type=\"submit\">Сохранить доступ Cloudflare</button><div id=\"cloudflareMsg\" class=\"msg\"></div></form></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.scheduled+' запланировано · '+d.posts.publishing+' отправляется · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / '+d.aiLimit+' · Kyrune '+d.kyruneRequests+'/100 · OpenRouter '+d.openRouterRequests+'/45<br>Изображения: '+d.cloudflareImagesUsed+' / '+d.cloudflareImagesLimit+' за сегодня'+(d.cloudflareConfigured?' · Cloudflare Images ✓':' · Cloudflare не настроен');el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_minutes','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_minutes:Number(el('digest_interval_minutes').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('cloudflareSettings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/cloudflare-settings',{account_id:el('cfAccountId').value.trim(),api_token:el('cfApiToken').value.trim()});el('cfApiToken').value='';el('cloudflareMsg').textContent='Доступ Cloudflare сохранён. ИИ будет использоваться только если подходящих фотографий не найдено.';await status()}catch(e){el('cloudflareMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
+function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Резервная модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал новостных карточек, минуты</label><input id=\"digest_interval_minutes\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div><form id=\"cloudflareSettings\"><h2 style=\"margin-top:24px\">Фотографии и ИИ-иллюстрации</h2><label>Cloudflare Account ID</label><input id=\"cfAccountId\" autocomplete=\"off\" placeholder=\"32 символа\"><label>Cloudflare Workers AI API Token</label><input id=\"cfApiToken\" type=\"password\" autocomplete=\"off\" placeholder=\"Вставь API Token\"><p class=\"hint\">Приоритет: фото исходной публикации → подходящее фото Wikimedia Commons со свободной лицензией → оригинальная ИИ-иллюстрация с явной пометкой. Все фото загружаются сервером RBN в Telegram файлом. Если подходящее реальное фото не найдено, при настроенном Cloudflare Workers AI создаётся иллюстрация; случайные стоковые изображения не используются.</p><button class=\"btn\" type=\"submit\">Сохранить доступ Cloudflare</button><div id=\"cloudflareMsg\" class=\"msg\"></div></form></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.scheduled+' запланировано · '+d.posts.publishing+' отправляется · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / '+d.aiLimit+' · Kyrune '+d.kyruneRequests+'/100 · OpenRouter '+d.openRouterRequests+'/45<br>Изображения: '+d.cloudflareImagesUsed+' / '+d.cloudflareImagesLimit+' за сегодня'+(d.cloudflareConfigured?' · Cloudflare Images ✓':' · Cloudflare не настроен');el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_minutes','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_minutes:Number(el('digest_interval_minutes').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('cloudflareSettings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/cloudflare-settings',{account_id:el('cfAccountId').value.trim(),api_token:el('cfApiToken').value.trim()});el('cfApiToken').value='';el('cloudflareMsg').textContent='Доступ Cloudflare сохранён. ИИ будет использоваться только если подходящих фотографий не найдено.';await status()}catch(e){el('cloudflareMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
 
 async function apiStatus(request) {
   if (!sessionValid(request)) return json({authenticated:false},401);
@@ -1318,19 +1442,21 @@ async function handle(request) {
     try {
       const token=await internalRouteToken();
       const triggerName=String(envelope.trigger?.name||"");
-      const result=triggerName==="news-publisher-1m"
-        ? await runPublicationTick()
-        : triggerName==="news-collector-1m"
-          ? await runCollectionTick()
-          : triggerName==="news-ai-worker-5m"
-            ? await runAiBacklogTick()
-            : token && path==="/internal/publish/"+token
-              ? await runPublicationTick()
-              : token && path==="/internal/collect/"+token
-                ? await runCollectionTick()
-                : token && path==="/internal/ai-boost/"+token
-                  ? await runAiBacklogTick()
-                  : await runTick();
+      const result=triggerName.startsWith("news-daily-digest-22-")
+        ? await runDailyDigest()
+        : triggerName==="news-publisher-1m"
+          ? await runPublicationTick()
+          : triggerName==="news-collector-1m"
+            ? await runCollectionTick()
+            : triggerName==="news-ai-worker-5m"
+              ? await runAiBacklogTick()
+              : token && path==="/internal/publish/"+token
+                ? await runPublicationTick()
+                : token && path==="/internal/collect/"+token
+                  ? await runCollectionTick()
+                  : token && path==="/internal/ai-boost/"+token
+                    ? await runAiBacklogTick()
+                    : await runTick();
       return json({ok:true,invocationId:neonInvocationId,result});
     } catch (error) {
       log("trigger_tick_failed",{path:loggedPath,error:String(error.message||error).slice(0,300)});
