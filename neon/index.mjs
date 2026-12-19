@@ -1002,7 +1002,7 @@ function stripTelegraphLinks(value) {
 function editorialTopicStyle(topic,headline="",summary="") {
   const normalized=normalizeNewsTopic(topic,headline,summary);
   const icons={
-    "Происшествия":"🚨","Политика":"🏛️","Экономика и бизнес":"📊","Спорт":"🏅",
+    "Происшествия":"⚠️","Политика":"🏛️","Экономика и бизнес":"📊","Спорт":"🏅",
     "Культура":"🎭","Наука и технологии":"🔬","Транспорт":"🚆","Погода":"🌦️",
     "Образование":"🎓","Здоровье":"🩺","Право и суды":"⚖️","Общество":"👥"
   };
