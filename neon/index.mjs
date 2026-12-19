@@ -130,13 +130,56 @@ function parseTelegramPosts(username, html) {
   }
   return posts.sort((a,b)=>a.message_id-b.message_id);
 }
+function xmlField(item, tag) {
+  const match=item.match(new RegExp("<"+tag+"(?:\\s[^>]*)?>([\\s\\S]*?)</"+tag+">","i"));
+  if (!match) return "";
+  const raw=match[1].replace(/<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>/g,"$1");
+  return decodeEntities(raw.replace(/<[^>]*>/g," ").replace(/\\s+/g," ").trim());
+}
+function parseRiaRss(xml) {
+  const items=[...xml.matchAll(/<item\\b[^>]*>([\\s\\S]*?)<\\/item>/gi)].slice(0,30);
+  const posts=[];
+  for (const match of items) {
+    const item=match[1];
+    const title=xmlField(item,"title");
+    const description=stripHtml(xmlField(item,"description"));
+    const link=xmlField(item,"link");
+    const rawDate=xmlField(item,"pubDate");
+    const date=rawDate?new Date(rawDate):new Date();
+    if (!title || !link || Number.isNaN(date.getTime())) continue;
+    const text=[title,description].filter(Boolean).join("\\n\\n").slice(0,12000);
+    if (text.length<20) continue;
+    const digest=createHash("sha256").update(link).digest("hex").slice(0,13);
+    const messageId=Number(BigInt("0x"+digest));
+    posts.push({
+      source:"rian_ru",
+      source_title:"РИА Новости",
+      message_id:messageId,
+      text,
+      posted_at:date.toISOString(),
+      url:link
+    });
+  }
+  return posts.sort((a,b)=>a.message_id-b.message_id);
+}
 async function fetchSource(username) {
-  const response = await fetch("https://t.me/s/"+encodeURIComponent(username), {
+  const response=await fetch("https://t.me/s/"+encodeURIComponent(username),{
     headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.0)"},
-    signal:AbortSignal.timeout(20000),
+    signal:AbortSignal.timeout(20000)
   });
   if (!response.ok) throw new Error("Telegram HTTP "+response.status);
-  return parseTelegramPosts(username,await response.text());
+  const html=await response.text();
+  const telegramPosts=parseTelegramPosts(username,html);
+  if (telegramPosts.length || username!=="rian_ru") return telegramPosts;
+  const rssResponse=await fetch("https://ria.ru/export/rss2/archive/index.xml",{
+    headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.0)"},
+    signal:AbortSignal.timeout(20000)
+  });
+  if (!rssResponse.ok) throw new Error("Telegram preview empty; RIA RSS HTTP "+rssResponse.status);
+  const rss=await rssResponse.text();
+  const fallback=parseRiaRss(rss);
+  log("source_rss_fallback",{source:username,items:fallback.length});
+  return fallback;
 }
 async function collectSources(config) {
   const sources=Array.isArray(config.sources)?config.sources:[];
