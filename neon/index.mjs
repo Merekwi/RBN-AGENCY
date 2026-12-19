@@ -1,12 +1,19 @@
 import { neon } from "./neon-driver.mjs";
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
 
-const sql = neon(process.env.DATABASE_URL);
+let sqlClient=null;
+function getSqlClient() {
+  if (sqlClient) return sqlClient;
+  const databaseUrl=String(process.env.DATABASE_URL || "").trim();
+  if (!databaseUrl) throw new Error("DATABASE_URL is not available in the Neon Function environment");
+  sqlClient=neon(databaseUrl);
+  return sqlClient;
+}
 const APP_NAME = "RBN Agency";
 const DEFAULT_MODEL = "openrouter/free";
 const MAX_AI_BATCH = 8;
 const DAILY_AI_LIMIT = 45;
-const query = (text, params = []) => sql.query(text, params);
+const query = (text, params = []) => getSqlClient().query(text, params);
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
 const log = (event, data = {}) => console.log("[RBN]", event, JSON.stringify(data));
 
