@@ -1,4 +1,4 @@
-name: Temporary RBN worker probe
+name: Temporary RBN route probe
 
 on:
   push:
@@ -12,12 +12,15 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Call Neon function
+      - name: Check RBN routes without sending messages
         shell: bash
         run: |
-          set -euo pipefail
-          curl --fail-with-body --silent --show-error --max-time 60 \
-            --request POST \
-            --header "Content-Type: application/json" \
-            --data '{"source":"github-actions-diagnostic"}' \
-            "https://br-rapid-silence-bh6y87fl-rbnworker.compute.c-10.eu-central-1.aws.neon.tech/"
+          set +e
+          for url in \
+            "https://br-rapid-silence-bh6y87fl-rbnagency.compute.c-10.eu-central-1.aws.neon.tech/health" \
+            "https://br-rapid-silence-bh6y87fl-rbnagency.compute.c-10.eu-central-1.aws.neon.tech/internal/tick?dry_run=1" \
+            "https://br-rapid-silence-bh6y87fl-rbnagency.compute.c-10.eu-central-1.aws.neon.tech/api/status"
+          do
+            echo "URL=$url"
+            curl --silent --show-error --max-time 20 --request GET --write-out "\\nHTTP=%{http_code}\\n" "$url"
+          done
