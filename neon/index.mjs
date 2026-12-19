@@ -177,13 +177,15 @@ function safeTelegraphPageUrl(candidate) {
   } catch { return null; }
 }
 function extractTelegraphArticleUrl(block) {
-  const source=String(block||"");
-  for(const match of source.matchAll(/<a\b[^>]*>/gi)) {
-    const safe=safeTelegraphPageUrl(htmlAttribute(match[0],"href"));
-    if(safe) return safe;
+  const source=String(block||"").replace(/\\u003a/gi,":").replace(/\\u002f/gi,"/");
+  for(const match of source.matchAll(/<(?:a|link)\b[^>]*>/gi)) {
+    for(const attr of ["href","data-href","data-url"]) {
+      const safe=safeTelegraphPageUrl(htmlAttribute(match[0],attr));
+      if(safe) return safe;
+    }
   }
-  for(const match of source.matchAll(/https?:\/\/(?:telegra\.ph|graph\.org)\/[A-Za-z0-9_-]+(?:-[0-9]{2}-[0-9]{2})?/gi)) {
-    const safe=safeTelegraphPageUrl(match[0]);
+  for(const match of source.matchAll(/https?:\/\/(?:www\.)?(?:telegra\.ph|graph\.org)\/[A-Za-z0-9_-]+(?:-[0-9]{2}-[0-9]{2})?(?:[?#][^\s"'<>]*)?/gi)) {
+    const safe=safeTelegraphPageUrl(match[0].replace(/&amp;/gi,"&"));
     if(safe) return safe;
   }
   return null;
@@ -242,6 +244,20 @@ function safeArticleImageUrl(candidate,articleUrl) {
     if(!imageExtension&&!(imageDirectory&&imageHost)) return null;
     parsed.hash="";
     return parsed.toString();
+  } catch { return null; }
+}
+function safeTelegraphImageUrl(candidate,articleUrl) {
+  const strict=safeArticleImageUrl(candidate,articleUrl);
+  if(strict) return strict;
+  try {
+    const page=new URL(articleUrl),image=new URL(String(candidate||"").trim(),page);
+    const pageHost=page.hostname.toLowerCase(),imageHost=image.hostname.toLowerCase();
+    const isTelegraphPage=pageHost==="telegra.ph"||pageHost.endsWith(".telegra.ph")||pageHost==="graph.org"||pageHost.endsWith(".graph.org");
+    const isTelegraphFile=imageHost==="telegra.ph"||imageHost.endsWith(".telegra.ph")||imageHost==="graph.org"||imageHost.endsWith(".graph.org");
+    if(!isTelegraphPage||!isTelegraphFile||image.protocol!=="https:"||image.username||image.password) return null;
+    if(!/^\/file\/[A-Za-z0-9._-]+\/?$/i.test(image.pathname)) return null;
+    image.hash="";
+    return image.toString();
   } catch { return null; }
 }
 function extractRssImage(item,articleUrl) {
@@ -323,7 +339,7 @@ function parseArticlePage(html,articleUrl) {
 
 async function enrichTelegraphArticle(post) {
   const articleUrl=safeTelegraphPageUrl(post.telegraph_url);
-  if(!articleUrl||post.media_url) return post;
+  if(!articleUrl||post.telegraph_image_url) return post;
   try {
     const pageUrl=new URL(articleUrl),path=pageUrl.pathname.replace(/^\//,"");
     if(!path) return post;
@@ -359,12 +375,12 @@ async function enrichTelegraphArticle(post) {
     walk(page.content||[]);
     let media=null;
     for(const candidate of candidates) {
-      media=safeArticleImageUrl(candidate,articleUrl);
+      media=safeTelegraphImageUrl(candidate,articleUrl);
       if(media) break;
     }
     if(media) {
       log("telegraph_article_image_found",{postId:Number(post.id),articleHost:pageUrl.hostname,title:String(page.title||"").slice(0,120),candidateCount:candidates.length});
-      return {...post,media_url:media};
+      return {...post,telegraph_image_url:media};
     }
     log("telegraph_article_image_not_found",{postId:Number(post.id),articleHost:pageUrl.hostname,title:String(page.title||"").slice(0,120),candidateCount:candidates.length});
     return post;
@@ -474,7 +490,7 @@ async function fetchSource(username, afterId = 0) {
     before = oldest;
   }
   const result=[...gathered.values()].sort((a,b)=>a.message_id-b.message_id);
-  const telegraphPosts=result.filter(post=>Number(post.message_id)>Number(afterId||0)&&post.telegraph_url&&!post.media_url).slice(-8);
+  const telegraphPosts=result.filter(post=>Number(post.message_id)>Number(afterId||0)&&post.telegraph_url&&!post.telegraph_image_url).slice(-8);
   if(telegraphPosts.length) {
     const enriched=await Promise.all(telegraphPosts.map(post=>enrichTelegraphArticle(post)));
     const byId=new Map(enriched.map(post=>[post.message_id,post]));
@@ -500,8 +516,8 @@ async function collectSources(config) {
         const cutoff=Date.now()-24*60*60*1000;
         const seedPosts=posts.filter(p=>new Date(p.posted_at).getTime()>=cutoff);
         for (const post of seedPosts) {
-          const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
-            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null]);
+          const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,telegraph_url,telegraph_image_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null,post.telegraph_url||null,post.telegraph_image_url||null]);
           summary.inserted+=inserted.length;
         }
         await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO UPDATE SET last_message_id=GREATEST(public.news_source_state.last_message_id,EXCLUDED.last_message_id),updated_at=now()",[username,newest]);
@@ -510,8 +526,8 @@ async function collectSources(config) {
         continue;
       }
       for (const post of posts.filter(p=>p.message_id>lastId)) {
-        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
-          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null]);
+        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,telegraph_url,telegraph_image_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null,post.telegraph_url||null,post.telegraph_image_url||null]);
         summary.inserted+=inserted.length;
       }
       await query("UPDATE public.news_source_state SET last_message_id=GREATEST(last_message_id,$2),updated_at=now() WHERE source=$1",[username,newest]);
@@ -653,16 +669,42 @@ function hasSubstantiveRiaBody(text) {
   return rest.length>=65&&!repeatsSourceHeadline(first,rest);
 }
 function isNonRussianEditorialItem(item) {
-  const editorialText=[
-    item?.headline,item?.summary,item?.why_it_matters,item?.topic,
-    Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,
-    item?.claims,item?.uncertainties
-  ].filter(Boolean).join(" ");
-  const letters=editorialText.match(/\p{L}/gu)||[];
-  if(letters.length<45) return false;
-  const cyrillic=editorialText.match(/\p{Script=Cyrillic}/gu)||[];
-  const latin=editorialText.match(/\p{Script=Latin}/gu)||[];
-  return latin.length>=45&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
+  const fields=[
+    {value:item?.headline,min:18},
+    {value:item?.summary,min:35},
+    {value:item?.why_it_matters,min:25},
+    {value:item?.topic,min:7},
+    {value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:7},
+    {value:item?.claims,min:30},
+    {value:item?.uncertainties,min:30}
+  ];
+  return fields.some(field=>{
+    const value=String(field.value||"");
+    const letters=value.match(/\p{L}/gu)||[];
+    if(letters.length<field.min) return false;
+    const cyrillic=value.match(/\p{Script=Cyrillic}/gu)||[];
+    const latin=value.match(/\p{Script=Latin}/gu)||[];
+    return latin.length>=field.min&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
+  });
+}
+function normalizeNewsTopic(value,headline="",summary="") {
+  const text=(String(value||"")+" "+String(headline||"")+" "+String(summary||""))
+    .toLowerCase().replace(/ё/g,"е");
+  if(/спорт|sport|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол/.test(text)) return "Спорт";
+  if(/пожар|fire|авари|accident|incident|происшеств|дтп|взрыв|эвакуац|rescue|спасател|crime|криминал/.test(text)) return "Происшествия";
+  if(/эконом|econom|business|бизнес|рынок|market|цены|prices|инфляц|инвестиц|компани|предприним/.test(text)) return "Экономика и бизнес";
+  if(/наук|science|технолог|technolog|исследован|искусственн.{0,8}интеллект|\bai\b|космос|astronomy/.test(text)) return "Наука и технологии";
+  if(/культур|culture|music|музык|кино|film|театр|искусств|art|литератур/.test(text)) return "Культура";
+  if(/образован|education|школ|университет|студент|экзамен/.test(text)) return "Образование";
+  if(/здоров|health|медицин|медицина|hospital|врач|лекарств|эпидем/.test(text)) return "Здоровье";
+  if(/транспорт|transport|авиац|airport|аэропорт|железнодорож|railway|поезд|автобус|метро/.test(text)) return "Транспорт";
+  if(/погод|weather|климат|температур|шторм|ураган|снегопад|наводнен/.test(text)) return "Погода";
+  if(/право|law|court|суд|закон|законопроект|прокуратур|следств|арест|приговор/.test(text)) return "Право и суды";
+  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(text)) return "Политика";
+  if(/общество|society|обществен|жител|миграц|мигрант|пенси|труд|работник|жкх|коммунал|социал/.test(text)) return "Общество";
+  const original=String(value||"").replace(/\s+/g," ").trim();
+  if(original&&/[А-Яа-яЁё]/.test(original)) return original.slice(0,48);
+  return "Новости";
 }
 
 function analysisPrompt(posts) {
@@ -677,7 +719,8 @@ function analysisPrompt(posts) {
     "why_it_matters оставляй пустым, если нет реального конкретного последствия. Запрещены автоматические выводы вроде «помогает планировать безопасность», «свидетельствует о напряжённости» и «может повлиять на ситуацию», если источник прямо не даёт основания для такого вывода.",
     "НЕ ПИШИ: «В этой статье», «Что известно», «Почему это важно» как повторяющиеся рубрики, длинные лиды, выводы от себя, риторические вопросы, канцелярит и клише вроде «ситуация продолжает развиваться», если источник этого не сообщает. Не превращай каждую новость в одинаковую карточку с одинаковыми оборотами.",
     "ТОЧНОСТЬ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. Слова чиновника, армии, ведомства или стороны конфликта обязательно атрибутируй как заявление этой стороны. Не пиши «подтверждено», если независимые источники в наборе не подтверждают одно событие.",
-    "Это широкая новостная лента, а не только международная политика. Учитывай значимые события внутри одной страны и города: происшествия, пожары, аварии, суды, решения властей, протесты, экономика, инфраструктура, безопасность, оборонные предприятия и общество. Не понижай важность только из-за локального масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
+    "Это широкая лента новостей, а не лента внешней политики. Равномерно замечай локальные и общенациональные события: происшествия, транспорт, погоду, экономику, бизнес, рынок, общество, суды, образование, здоровье, науку, технологии, культуру и спорт, а также международные события. Не отдавай международной политике автоматический приоритет. Поле topic всегда пиши по-русски и выбирай одну короткую категорию: Происшествия, Политика, Экономика и бизнес, Спорт, Культура, Наука и технологии, Транспорт, Погода, Образование, Здоровье, Право и суды или Общество. Не делай topic равным стране или общему слову «Международные события», если есть конкретная тема. Не понижай значимость локального события только из-за масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
+    "Никогда не добавляй в headline, summary, why_it_matters или другие редакционные поля URL, адреса telegra.ph или graph.org и фразы со ссылками на Telegraph. Ссылку на исходную публикацию добавляет сам бот.",
     "Если несколько сообщений описывают одно событие, пометь повтор через duplicate_of, а у основного сообщения укажи число corroborating_sources. Перепечатки одного заявления не считай независимым подтверждением.",
     "importance 9-10 — исключительное событие для немедленного уведомления; не злоупотребляй срочностью. Важные локальные события обычно 3-7, крупные происшествия 5-9, мелкие бытовые происшествия 1-3.",
     "Технические поля claims и uncertainties заполняй кратко, не более 180 символов каждое. Ответ должен быть компактным и машинно-читаемым JSON.",
@@ -807,13 +850,16 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
   const batchLimit=provider==="kyrune"?KYRUNE_AI_BATCH:MAX_AI_BATCH;
   await pruneRecentDuplicates();
-  const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
+  const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,telegraph_url,telegraph_image_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
   if (!posts.length) return {analyzed:0,quota:quota.used,provider};
-  const enrichedPosts=await Promise.all(posts.map(post=>enrichRiaArticle(post)));
+  const enrichedPosts=await Promise.all(posts.map(async post=>{
+    const withRia=await enrichRiaArticle(post);
+    return enrichTelegraphArticle(withRia);
+  }));
   for(let i=0;i<posts.length;i++) {
     const before=posts[i],after=enrichedPosts[i];
-    if(String(before.text||"")!==String(after.text||"")||String(before.media_url||"")!==String(after.media_url||"")||String(before.video_url||"")!==String(after.video_url||"")) {
-      await query("UPDATE public.news_posts SET text=$2,media_url=$3,video_url=$4 WHERE id=$1",[before.id,String(after.text||""),after.media_url||null,after.video_url||null]);
+    if(String(before.text||"")!==String(after.text||"")||String(before.media_url||"")!==String(after.media_url||"")||String(before.video_url||"")!==String(after.video_url||"")||String(before.telegraph_url||"")!==String(after.telegraph_url||"")||String(before.telegraph_image_url||"")!==String(after.telegraph_image_url||"")) {
+      await query("UPDATE public.news_posts SET text=$2,media_url=$3,video_url=$4,telegraph_url=$5,telegraph_image_url=$6 WHERE id=$1",[before.id,String(after.text||""),after.media_url||null,after.video_url||null,after.telegraph_url||null,after.telegraph_image_url||null]);
     }
   }
   const textLimit=provider==="kyrune"?2600:5000;
@@ -887,7 +933,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,summaryLength:String(item.summary||"").length});
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
-    const fields={topic:String(item.topic||"Международные события").slice(0,120),headline:String(item.headline||"Новостное сообщение").slice(0,400),
+    const fields={topic:normalizeNewsTopic(item.topic,item.headline,item.summary||post.text),headline:String(item.headline||"Новостное сообщение").slice(0,400),
       summary:String(item.summary||post.text).slice(0,560),why:String(item.why_it_matters||"").slice(0,220),
       claims:String(item.claims||"").slice(0,1200),uncertainties:String(item.uncertainties||"").slice(0,1200),
       count:Math.max(1,Number(item.corroborating_sources)||1)};
@@ -938,16 +984,22 @@ function isTelegraphPageUrl(value) {
     return host==="telegra.ph"||host.endsWith(".telegra.ph")||host==="graph.org"||host.endsWith(".graph.org");
   } catch { return false; }
 }
+function stripTelegraphLinks(value) {
+  return String(value||"")
+    .replace(/https?:\/\/(?:www\.)?(?:telegra\.ph|graph\.org)\/[^\s<>"']*/gi,"")
+    .replace(/(?:www\.)?(?:telegra\.ph|graph\.org)\/[^\s<>"']*/gi,"")
+    .replace(/\s+([,.;!?])/g,"$1").replace(/\s{2,}/g," ").trim();
+}
 function formatEditorialArticle(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const sourceUrl=isTelegraphPageUrl(post.url)?"":htmlEscape(post.url||"");
   const sourceMarkup=sourceUrl?"<a href='"+sourceUrl+"'>"+source+"</a>":source;
-  const headline=htmlEscape(String(post.headline||"Новость").replace(/\s+/g," ").trim().slice(0,165));
-  const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,285));
-  const context=htmlEscape(String(post.why_it_matters||"").replace(/\s+/g," ").trim().slice(0,155));
+  const headline=htmlEscape(stripTelegraphLinks(post.headline||"Новость").replace(/\s+/g," ").trim().slice(0,165));
+  const summary=htmlEscape(stripTelegraphLinks(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,285));
+  const context=htmlEscape(stripTelegraphLinks(post.why_it_matters||"").replace(/\s+/g," ").trim().slice(0,155));
   const topic=String(post.topic||"").trim();
   const region=String(post.regions||"").replace(/\s+/g," ").trim().slice(0,90);
-  const label=topic?htmlEscape(topic.toLocaleUpperCase("ru-RU")):"МЕЖДУНАРОДНАЯ ПОВЕСТКА";
+  const label=htmlEscape(normalizeNewsTopic(topic,post.headline,post.summary).toLocaleUpperCase("ru-RU"));
   const evidence=Number(post.corroborating_sources)>1
     ? "сопоставлено сообщений: "+Number(post.corroborating_sources)
     : "один источник";
@@ -1519,10 +1571,11 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       log("source_video_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});
     }
   }
-  if(post.media_url) {
+  const preferredPhotoUrl=post.telegraph_image_url||post.media_url;
+  if(preferredPhotoUrl) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,post.media_url,formatPhotoCaption(post,urgent));
-      log("source_photo_published",{source:post.source,postId:Number(post.id)});
+      await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,formatPhotoCaption(post,urgent));
+      log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id)});
       return true;
     } catch(error) {
       log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,160)});
@@ -1581,7 +1634,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
 }
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
   await pruneRecentDuplicates();
-  const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
+  const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,telegraph_url,telegraph_image_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
   let sent=0;
   for (const post of pending) {
     await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
@@ -1613,7 +1666,7 @@ async function publishDigestIfDue(config,credentials) {
   const key="last_digest_at",last=await getRuntime(key),now=Date.now();
   const intervalMinutes=Number(config.digest_interval_minutes || (Number(config.digest_interval_hours||4)*60));
   if (last&&now-new Date(last).getTime()<intervalMinutes*60000) return 0;
-  const posts=await query("SELECT id,source,source_title,text,url,media_url,video_url,posted_at,headline,summary,why_it_matters,certainty,corroborating_sources FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 8");
+  const posts=await query("SELECT id,source,source_title,text,url,media_url,video_url,telegraph_url,telegraph_image_url,posted_at,headline,summary,why_it_matters,certainty,corroborating_sources FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 8");
   if (!posts.length) return 0;
   let sent=0;
   for (const post of posts) {
@@ -1779,12 +1832,34 @@ async function scheduleQueuedPosts() {
   await pruneRecentDuplicates();
   const rows=await query(\`
     WITH pending AS (
-      SELECT id,importance,posted_at,status,scheduled_at
+      SELECT id,importance,posted_at,status,scheduled_at,topic
       FROM public.news_posts
       WHERE status IN ('queued','scheduled')
-    ), ranked AS (
-      SELECT id,row_number() OVER (ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
+    ), grouped AS (
+      SELECT id,importance,posted_at,
+        CASE
+          WHEN lower(coalesce(topic,'')) ~ '(спорт|sport|football|hockey|basketball|tennis)' THEN 'sport'
+          WHEN lower(coalesce(topic,'')) ~ '(эконом|econom|business|бизнес|market|рынок|цены)' THEN 'economy'
+          WHEN lower(coalesce(topic,'')) ~ '(наук|science|технолог|technolog|astronomy|космос)' THEN 'science'
+          WHEN lower(coalesce(topic,'')) ~ '(культур|culture|music|музык|кино|театр)' THEN 'culture'
+          WHEN lower(coalesce(topic,'')) ~ '(образован|education|школ|университет)' THEN 'education'
+          WHEN lower(coalesce(topic,'')) ~ '(здоров|health|медицин)' THEN 'health'
+          WHEN lower(coalesce(topic,'')) ~ '(транспорт|transport|авиац|airport|railway)' THEN 'transport'
+          WHEN lower(coalesce(topic,'')) ~ '(погод|weather|климат|шторм)' THEN 'weather'
+          WHEN lower(coalesce(topic,'')) ~ '(происшеств|incident|пожар|fire|авари|accident|дтп|crime)' THEN 'incidents'
+          WHEN lower(coalesce(topic,'')) ~ '(право|law|court|суд|закон|прокуратур)' THEN 'law'
+          WHEN lower(coalesce(topic,'')) ~ '(общество|society|миграц|труд|социал)' THEN 'society'
+          WHEN lower(coalesce(topic,'')) ~ '(полит|politic|military|военн|оборона|security|дипломат|войн)' THEN 'politics'
+          ELSE 'other'
+        END AS topic_group
       FROM pending
+    ), category_ranked AS (
+      SELECT id,importance,posted_at,
+        row_number() OVER (PARTITION BY topic_group ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS category_position
+      FROM grouped
+    ), ranked AS (
+      SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
+      FROM category_ranked
     ), params AS (
       SELECT COUNT(*)::int AS queue_depth,
         CASE WHEN COUNT(*)>=9 THEN 15 WHEN COUNT(*)>=4 THEN 30 ELSE 60 END AS gap_seconds
@@ -1827,7 +1902,7 @@ async function runPublicationTick() {
     )
     UPDATE public.news_posts p SET status='publishing'
     FROM candidate c WHERE p.id=c.id
-    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
+    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
   \`,[batchLimit]);
   if(!claimed.length) return {published:0,waiting:true,dueCount};
   let sent=0;
@@ -1976,11 +2051,39 @@ async function runAiBacklogTick() {
         }
       }
     } else ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
+    let aiCatchUp=null;
+    const afterFirstBatch=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
+    const remainingAfterFirst=Number(afterFirstBatch[0]?.count||0);
+    const ageRows=await query("SELECT EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
+    const oldestAgeSeconds=Number(ageRows[0]?.oldest_age_seconds||0);
+    const firstProviderBatchSize=String(provider).startsWith("kyrune")?KYRUNE_AI_BATCH:MAX_AI_BATCH;
+    const catchUpNeeded=remainingAfterFirst>0&&(remainingBefore>firstProviderBatchSize||oldestAgeSeconds>=8*60);
+    if(catchUpNeeded&&Number(ai?.analyzed||0)>0) {
+      const latestOpenQuota=await getQuota("openrouter"),latestKyruneQuota=await getQuota("kyrune");
+      const latestCombinedUsed=latestOpenQuota.used+latestKyruneQuota.used;
+      const catchUpNow=Date.now(),catchUpDayStart=Date.UTC(new Date(catchUpNow).getUTCFullYear(),new Date(catchUpNow).getUTCMonth(),new Date(catchUpNow).getUTCDate());
+      const catchUpAllowed=Math.min(DAILY_AI_LIMIT,Math.floor((catchUpNow-catchUpDayStart)/86400000*DAILY_AI_LIMIT)+1);
+      const catchUpModel=ai.model||null;
+      if(latestCombinedUsed<DAILY_AI_LIMIT&&latestCombinedUsed<catchUpAllowed) {
+        try {
+          if(String(provider).startsWith("kyrune")&&latestKyruneQuota.used<KYRUNE_POOL_DAILY_LIMIT) {
+            aiCatchUp=await analyzeBatch(null,config,"kyrune",catchUpModel||"kyrune-mini-1.0-free");
+          } else if(credentials.openRouterKey&&latestOpenQuota.used<OPENROUTER_DAILY_LIMIT) {
+            aiCatchUp=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
+          }
+          if(aiCatchUp) log("ai_catch_up_batch_completed",{initialBacklog:remainingBefore,remainingBeforeCatchUp:remainingAfterFirst,oldestAgeSeconds,analyzed:aiCatchUp.analyzed||0,provider:aiCatchUp.provider||provider});
+        } catch(catchUpError) {
+          log("ai_catch_up_batch_failed",{remaining:remainingAfterFirst,error:String(catchUpError.message||catchUpError).slice(0,220)});
+        }
+      } else {
+        log("ai_catch_up_waiting_for_quota",{remaining:remainingAfterFirst,used:latestCombinedUsed,allowed:catchUpAllowed,limit:DAILY_AI_LIMIT});
+      }
+    }
     const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel,credentials):0;
     const scheduledAssigned=await scheduleQueuedPosts();
     const after=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
     const remaining=Number(after[0]?.count||0);
-    const result={ok:true,ai,provider,urgentPublished,scheduledAssigned,remaining,complete:remaining===0};
+    const result={ok:true,ai,aiCatchUp,provider,urgentPublished,scheduledAssigned,remaining,complete:remaining===0};
     log("ai_worker_tick_complete",result);
     return result;
   } catch(error) {
