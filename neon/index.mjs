@@ -12,7 +12,10 @@ function getSqlClient() {
 const APP_NAME = "RBN Agency";
 const DEFAULT_MODEL = "openrouter/free";
 const MAX_AI_BATCH = 12;
-const DAILY_AI_LIMIT = 45;
+const OPENROUTER_DAILY_LIMIT = 45;
+const KYRUNE_POOL_DAILY_LIMIT = 45;
+const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT;
+const KYRUNE_PUBLIC_CHAT_URL = "https://br-divine-mud-bg4yk8bu-eroapi.compute.c-9.eu-central-1.aws.neon.tech/api/ero/public-chat";
 const query = (text, params = []) => getSqlClient().query(text, params);
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
 const log = (event, data = {}) => console.log("[RBN]", event, JSON.stringify(data));
@@ -292,6 +295,29 @@ async function openRouterChat(apiKey,model,messages,maxTokens=2400) {
   }
   return content;
 }
+async function kyrunePoolChat(messages) {
+  const response=await fetch(KYRUNE_PUBLIC_CHAT_URL,{
+    method:"POST",
+    headers:{"origin":"https://merekwi.github.io","content-type":"application/json","accept":"application/json"},
+    body:JSON.stringify({kind:"chat",payload:{model:"kyrune-mini-1.0-free",messages}}),
+    signal:AbortSignal.timeout(90000),
+  });
+  const raw=await response.text();
+  let parsed={};
+  try { parsed=JSON.parse(raw); } catch {}
+  if (!response.ok) {
+    const detail=parsed?.error?.message || parsed?.error?.code || parsed?.message || raw.slice(0,220);
+    const code=parsed?.error?.code || parsed?.code || "";
+    throw new Error("Kyrune pool HTTP "+response.status+(code?" ["+code+"]":"")+": "+String(detail).slice(0,220));
+  }
+  const choice=parsed?.choices?.[0] || {};
+  const message=choice.message || {};
+  let content=message.content;
+  if (Array.isArray(content)) content=content.map(part=>typeof part==="string"?part:(part?.text || part?.content || "")).join("\\n");
+  if (typeof content!=="string" || !content.trim()) throw new Error("Kyrune pool returned an empty completion");
+  return content;
+}
+
 function extractJson(content) {
   const fence=String.fromCharCode(96).repeat(3);
   const text=String(content||"").replace(new RegExp("^"+fence+"(?:json)?","i"),"").replace(new RegExp(fence+"$"),"").trim();
@@ -299,8 +325,9 @@ function extractJson(content) {
   if (start<0||end<=start) throw new Error("AI response did not contain JSON");
   return JSON.parse(text.slice(start,end+1));
 }
-async function getQuota() {
-  const key="openrouter_daily_"+new Date().toISOString().slice(0,10);
+async function getQuota(provider="openrouter") {
+  const prefix=provider==="kyrune"?"kyrune_pool_daily_":"openrouter_daily_";
+  const key=prefix+new Date().toISOString().slice(0,10);
   const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
   return {key,used:rows.length?Number(rows[0].value)||0:0};
 }
@@ -319,19 +346,25 @@ function analysisPrompt(posts) {
     "Сообщения: "+JSON.stringify(posts),
   ].join("\n\n");
 }
-async function analyzeBatch(apiKey,config) {
-  const quota=await getQuota();
-  if (quota.used>=DAILY_AI_LIMIT) {log("ai_quota_reached",{used:quota.used,limit:DAILY_AI_LIMIT});return {analyzed:0,quota:quota.used,reason:"daily_limit"};}
+async function analyzeBatch(apiKey,config,provider="openrouter") {
+  const quota=await getQuota(provider);
+  const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
+  if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
   const posts=await query("SELECT id,source,source_title,text,posted_at,url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+MAX_AI_BATCH);
-  if (!posts.length) return {analyzed:0,quota:quota.used};
-  const safePosts=posts.map(p=>({...p,id:Number(p.id),text:String(p.text||"").slice(0,3500)}));
+  if (!posts.length) return {analyzed:0,quota:quota.used,provider};
+  const textLimit=provider==="kyrune"?2200:3500;
+  const safePosts=posts.map(p=>({...p,id:Number(p.id),text:String(p.text||"").slice(0,textLimit)}));
   // Reserve quota before calling the provider: failed, timed-out, and malformed replies also consume provider quota.
   await setQuota(quota.key,quota.used+1);
   await setRuntime("last_ai_request_at",new Date().toISOString());
-  const content=await openRouterChat(apiKey,config.model||DEFAULT_MODEL,[
+  const messages=[
     {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
     {role:"user",content:analysisPrompt(safePosts)},
-  ],9000);
+  ];
+  const model=provider==="kyrune"?"kyrune-mini-1.0-free":(config.model||DEFAULT_MODEL);
+  const content=provider==="kyrune"
+    ? await kyrunePoolChat(messages)
+    : await openRouterChat(apiKey,model,messages,9000);
   const result=extractJson(content);
   if (!Array.isArray(result.items)) throw new Error("AI response has no items array");
   let analyzed=0;
@@ -359,8 +392,8 @@ async function analyzeBatch(apiKey,config) {
     }
     analyzed++;
   }
-  log("ai_batch_processed",{analyzed,quota:quota.used+1,model:config.model||DEFAULT_MODEL});
-  return {analyzed,quota:quota.used+1};
+  log("ai_batch_processed",{analyzed,quota:quota.used+1,provider,model});
+  return {analyzed,quota:quota.used+1,provider,model};
 }
 async function sendTelegram(botToken,chatId,text) {
   if (!botToken) throw new Error("Telegram bot token missing");
@@ -579,47 +612,63 @@ async function runCollectionTick() {
 async function runAiBacklogTick() {
   const before=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
   const remainingBefore=Number(before[0]?.count||0);
-  if (!remainingBefore) {
-    log("ai_worker_queue_empty");
-    return {ok:true,complete:true,remaining:0};
+  if (!remainingBefore) { log("ai_worker_queue_empty"); return {ok:true,complete:true,remaining:0}; }
+  const openQuota=await getQuota("openrouter"),kyruneQuota=await getQuota("kyrune");
+  const totalQuota=openQuota.used+kyruneQuota.used;
+  if (totalQuota>=DAILY_AI_LIMIT) {
+    log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:openQuota.used,kyrune:kyruneQuota.used,remaining:remainingBefore});
+    return {ok:true,waitingForDailyReset:true,remaining:remainingBefore,quota:totalQuota,limit:DAILY_AI_LIMIT};
   }
-  const quota=await getQuota();
-  if (quota.used>=DAILY_AI_LIMIT) {
-    log("ai_quota_reached",{used:quota.used,limit:DAILY_AI_LIMIT,remaining:remainingBefore});
-    return {ok:true,waitingForDailyReset:true,remaining:remainingBefore,quota:quota.used};
-  }
-  // Release today's free quota gradually. If earlier slots were unused, catch up now.
-  const now=Date.now();
-  const dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
+  const now=Date.now(),dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
   const allowedByNow=Math.min(DAILY_AI_LIMIT,Math.floor((now-dayStart)/86400000*DAILY_AI_LIMIT)+1);
-  if (quota.used>=allowedByNow) {
-    const nextEligibleAt=new Date(dayStart+(quota.used/DAILY_AI_LIMIT)*86400000).toISOString();
-    log("ai_quota_pacing_wait",{used:quota.used,allowedByNow,remaining:remainingBefore,nextEligibleAt});
-    return {ok:true,pacing:true,remaining:remainingBefore,quota:quota.used,nextEligibleAt};
+  if (totalQuota>=allowedByNow) {
+    const nextEligibleAt=new Date(dayStart+(totalQuota/DAILY_AI_LIMIT)*86400000).toISOString();
+    log("ai_combined_quota_pacing_wait",{used:totalQuota,allowedByNow,remaining:remainingBefore,nextEligibleAt});
+    return {ok:true,pacing:true,remaining:remainingBefore,quota:totalQuota,nextEligibleAt};
   }
   const lockAcquired=await acquireAiLock();
-  if (!lockAcquired) {
-    log("ai_worker_lock_skipped",{remaining:remainingBefore});
-    return {skipped:"ai_worker_locked",remaining:remainingBefore};
-  }
+  if (!lockAcquired) { log("ai_worker_lock_skipped",{remaining:remainingBefore}); return {skipped:"ai_worker_locked",remaining:remainingBefore}; }
   try {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
-    if (!credentials.openRouterKey) throw new Error("OpenRouter key is missing");
-    const ai=await analyzeBatch(credentials.openRouterKey,config);
+    const pauseRaw=await getRuntime("kyrune_pool_paused_until"),pauseTime=pauseRaw?Date.parse(pauseRaw):0;
+    const kyruneReady=kyruneQuota.used<KYRUNE_POOL_DAILY_LIMIT&&(!Number.isFinite(pauseTime)||pauseTime<=Date.now());
+    const openRouterReady=Boolean(credentials.openRouterKey)&&openQuota.used<OPENROUTER_DAILY_LIMIT;
+    if(!kyruneReady&&!openRouterReady) {
+      log("ai_no_free_provider_available",{kyruneUsed:kyruneQuota.used,openrouterUsed:openQuota.used,remaining:remainingBefore,pauseUntil:pauseRaw||null});
+      return {ok:true,waitingForProvider:true,remaining:remainingBefore,kyruneQuota:kyruneQuota.used,openRouterQuota:openQuota.used};
+    }
+    let provider=kyruneReady?"kyrune":"openrouter",ai;
+    if(provider==="kyrune") {
+      try {
+        ai=await analyzeBatch(null,config,"kyrune");
+        await setRuntime("kyrune_pool_paused_until","");
+      } catch(kyruneError) {
+        const message=String(kyruneError.message||kyruneError).slice(0,280);
+        const quotaExhausted=/pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached/i.test(message);
+        const pauseUntil=quotaExhausted
+          ? new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth(),new Date().getUTCDate()+1,0,5,0)).toISOString()
+          : new Date(Date.now()+10*60*1000).toISOString();
+        await setRuntime("kyrune_pool_paused_until",pauseUntil);
+        log("kyrune_pool_request_failed",{error:message,pauseUntil});
+        const latestOpenQuota=await getQuota("openrouter");
+        if(credentials.openRouterKey&&latestOpenQuota.used<OPENROUTER_DAILY_LIMIT) {
+          provider="openrouter";
+          ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
+        } else throw kyruneError;
+      }
+    } else ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
     const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel):0;
     const scheduledAssigned=await scheduleQueuedPosts();
     const after=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
     const remaining=Number(after[0]?.count||0);
-    const result={ok:true,ai,urgentPublished,scheduledAssigned,remaining,complete:remaining===0};
+    const result={ok:true,ai,provider,urgentPublished,scheduledAssigned,remaining,complete:remaining===0};
     log("ai_worker_tick_complete",result);
     return result;
   } catch(error) {
     const message=String(error.message||error).slice(0,300);
     log("ai_worker_tick_failed",{error:message});
     return {ok:false,error:message,remaining:remainingBefore};
-  } finally {
-    await releaseAiLock();
-  }
+  } finally { await releaseAiLock(); }
 }
 async function diagnostic() {
   const report={database:false,decrypt:false,telegram:false,openrouter:false,sources:{}};
@@ -680,17 +729,20 @@ async function diagnostic() {
   }
   log("diagnostic_complete",report);return report;
 }
-function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал новостных карточек, минуты</label><input id=\"digest_interval_minutes\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.scheduled+' запланировано · '+d.posts.publishing+' отправляется · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / 45';el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_minutes','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_minutes:Number(el('digest_interval_minutes').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
+function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Резервная модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал новостных карточек, минуты</label><input id=\"digest_interval_minutes\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.scheduled+' запланировано · '+d.posts.publishing+' отправляется · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / '+d.aiLimit+' · Kyrune '+d.kyruneRequests+'/45 · OpenRouter '+d.openRouterRequests+'/45';el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_minutes','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_minutes:Number(el('digest_interval_minutes').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
 
 async function apiStatus(request) {
   if (!sessionValid(request)) return json({authenticated:false},401);
   const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
   const counts={new:0,queued:0,scheduled:0,publishing:0,published:0,skipped:0,urgent_pending:0};
   for (const row of rows) counts[row.status]=Number(row.count);
-  const configRow=await getConfig(),secrets=decryptSecrets(configRow.encrypted_secrets),creds=getCredentials(secrets),quota=await getQuota();
+  const configRow=await getConfig(),secrets=decryptSecrets(configRow.encrypted_secrets),creds=getCredentials(secrets);
+  const openRouterQuota=await getQuota("openrouter"),kyruneQuota=await getQuota("kyrune");
   return json({authenticated:true,database:true,botToken:Boolean(creds.botToken),openRouterKey:Boolean(creds.openRouterKey),
     model:configRow.public_config?.model||DEFAULT_MODEL,channel:configRow.public_config?.target_channel||"",posts:counts,
-    aiRequests:quota.used,sources:Array.isArray(configRow.public_config?.sources)?configRow.public_config.sources:[]});
+    aiRequests:openRouterQuota.used+kyruneQuota.used,aiLimit:DAILY_AI_LIMIT,
+    openRouterRequests:openRouterQuota.used,kyruneRequests:kyruneQuota.used,
+    sources:Array.isArray(configRow.public_config?.sources)?configRow.public_config.sources:[]});
 }
 async function handle(request) {
   const url=new URL(request.url);
