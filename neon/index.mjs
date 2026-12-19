@@ -1,5 +1,5 @@
 import { neon } from "./neon-driver.mjs";
-import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 let sqlClient=null;
 function getSqlClient() {
@@ -16,6 +16,8 @@ const OPENROUTER_DAILY_LIMIT = 45;
 const KYRUNE_POOL_DAILY_LIMIT = 45;
 const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT;
 const KYRUNE_PUBLIC_CHAT_URL = "https://br-divine-mud-bg4yk8bu-eroapi.compute.c-9.eu-central-1.aws.neon.tech/api/ero/public-chat";
+const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const CLOUDFLARE_IMAGE_DAILY_LIMIT = 150;
 const query = (text, params = []) => getSqlClient().query(text, params);
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
 const log = (event, data = {}) => console.log("[RBN]", event, JSON.stringify(data));
@@ -90,6 +92,14 @@ function decryptSecrets(encrypted) {
   }
   throw new Error("Unable to decrypt saved credentials with configured encryption key");
 }
+function encryptSecrets(secrets) {
+  const candidates=keyCandidates(process.env.CONFIG_ENCRYPTION_KEY);
+  if(!candidates.length) throw new Error("CONFIG_ENCRYPTION_KEY is not configured");
+  const iv=randomBytes(12);
+  const cipher=createCipheriv("aes-256-gcm",candidates[0],iv);
+  const ciphertext=Buffer.concat([cipher.update(JSON.stringify(secrets||{}),"utf8"),cipher.final()]);
+  return [iv.toString("base64"),cipher.getAuthTag().toString("base64"),ciphertext.toString("base64")].join(".");
+}
 function normalizeKey(key) { return String(key).toLowerCase().replace(/[^a-z0-9]/g, ""); }
 function pickSecret(secrets, names) {
   const normalized = new Map(Object.entries(secrets || {}).map(([k,v]) => [normalizeKey(k),v]));
@@ -105,6 +115,8 @@ function getCredentials(secrets) {
     openRouterKey: pickSecret(secrets, ["openrouter_api_key","openRouterApiKey","openrouter_key","openRouterKey","OPENROUTER_API_KEY","openai_key","openaiApiKey","openaiKey","openaikey","ai_api_key","model_api_key"]),
     telegramApiId: pickSecret(secrets, ["telegram_api_id","telegramApiId","TELEGRAM_API_ID"]),
     telegramApiHash: pickSecret(secrets, ["telegram_api_hash","telegramApiHash","TELEGRAM_API_HASH"]),
+    cloudflareApiToken: pickSecret(secrets, ["cloudflare_api_token","CLOUDFLARE_API_TOKEN","cloudflareApiToken"]),
+    cloudflareAccountId: pickSecret(secrets, ["cloudflare_account_id","CLOUDFLARE_ACCOUNT_ID","cloudflareAccountId"]),
   };
 }
 function htmlEscape(value) { return String(value ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
@@ -441,11 +453,123 @@ async function sendTelegramPhoto(botToken,chatId,photo,caption) {
     body:JSON.stringify({chat_id:chatId,photo,caption:String(caption).slice(0,1000),parse_mode:"HTML"}),
     signal:AbortSignal.timeout(30000),
   });
-  const data=await response.json();
+  const data=await response.json().catch(()=>({}));
   if (!response.ok||!data.ok) throw new Error("Telegram sendPhoto failed: "+String(data.description||response.status).slice(0,180));
   return data.result;
 }
-async function publishNewsCard(botToken,targetChannel,post,urgent=false) {
+async function sendTelegramPhotoBytes(botToken,chatId,bytes,caption) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength<8000) throw new Error("Generated image is empty or too small");
+  const form=new FormData();
+  form.set("chat_id",String(chatId));
+  form.set("caption",String(caption).slice(0,1000));
+  form.set("parse_mode","HTML");
+  form.set("photo",new Blob([bytes],{type:"image/jpeg"}),"rbn-ai-illustration.jpg");
+  const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendPhoto",{
+    method:"POST",body:form,signal:AbortSignal.timeout(45000),
+  });
+  const data=await response.json().catch(()=>({}));
+  if (!response.ok||!data.ok) throw new Error("Telegram sendPhoto upload failed: "+String(data.description||response.status).slice(0,180));
+  return data.result;
+}
+function buildNewsImagePrompt(post) {
+  const styles=[
+    "cinematic documentary-style editorial scene, wide environmental framing, natural directional light, layered depth, restrained color grading",
+    "premium 3D editorial miniature diorama, tilt-shift macro photography, tactile materials, dramatic but believable lighting",
+    "layered paper-cut collage, bold asymmetrical composition, subtle paper grain, sophisticated print-editorial art direction",
+    "architectural editorial illustration, three-quarter isometric perspective, precise geometry, detailed real-world materials",
+    "high-end photo-realistic conceptual still life, symbolic objects, close foreground detail, generous negative space",
+    "expressive screen-print and linocut editorial artwork, textured ink, strong silhouette, limited but vivid color palette",
+    "atmospheric aerial perspective, expansive cinematic composition, weather and light conveying the mood without exaggeration",
+    "minimal geometric editorial illustration, large clear shapes, refined texture, unusual crop and strong visual hierarchy",
+    "cinematic close-up with shallow depth of field, unexpected camera angle, subtle reflections and natural imperfections",
+    "realistic editorial concept art with a human-scale environment, candid visual storytelling, soft ambient light"
+  ];
+  const hash=createHash("sha256").update(String(post.id)+"|"+String(post.headline||post.text||"")).digest();
+  const style=styles[hash[0]%styles.length];
+  const subject=String(post.headline||post.topic||"").slice(0,260);
+  const context=String(post.summary||post.text||"").replace(/\s+/g," ").slice(0,460);
+  const topic=String(post.topic||"").slice(0,100);
+  const region=String(post.regions||"").slice(0,100);
+  const caution=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал/i.test(topic+" "+subject);
+  const safety=caution
+    ? "For conflict, crime, accident or disaster coverage, use a non-graphic symbolic or environmental editorial visualization. Do not invent a specific scene, identifiable victim, perpetrator, casualty, weapon detail or unverified action. No gore, bodies, visible injuries or sensational explosions."
+    : "Do not invent people, events, locations or factual details that are absent from the source text.";
+  return [
+    "Create one original illustration for a serious international news agency article.",
+    "News subject: "+subject,
+    "Context from the source: "+context,
+    topic?"Topic: "+topic:"",
+    region?"Region: "+region:"",
+    "Visual direction: "+style+".",
+    safety,
+    "The image must be visually distinct from generic stock photography and from a flat news template. Make the subject immediately readable at phone-screen size. No words, letters, captions, logos, watermarks, borders, UI, charts or fake newspaper text. Do not imitate a known artist or publication brand."
+  ].filter(Boolean).join(" ");
+}
+async function reserveCloudflareImageQuota() {
+  const key="cloudflare_images_daily_"+new Date().toISOString().slice(0,10);
+  const rows=await query(
+    "INSERT INTO public.news_runtime_state(key,value,updated_at) VALUES($1,'1',now()) " +
+    "ON CONFLICT(key) DO UPDATE SET value=(CASE WHEN public.news_runtime_state.value ~ '^[0-9]+$' THEN public.news_runtime_state.value::integer ELSE 0 END + 1)::text,updated_at=now() " +
+    "WHERE (CASE WHEN public.news_runtime_state.value ~ '^[0-9]+$' THEN public.news_runtime_state.value::integer ELSE 0 END) < $2 " +
+    "RETURNING value",
+    [key,CLOUDFLARE_IMAGE_DAILY_LIMIT]
+  );
+  return rows.length?Number(rows[0].value):0;
+}
+async function generateCloudflareNewsImage(credentials,post) {
+  if(!credentials?.cloudflareApiToken||!credentials?.cloudflareAccountId) return null;
+  const quota=await reserveCloudflareImageQuota();
+  if(!quota) {
+    log("cloudflare_image_quota_reached",{limit:CLOUDFLARE_IMAGE_DAILY_LIMIT,postId:Number(post.id)});
+    return null;
+  }
+  const seed=createHash("sha256").update("rbn-image:"+post.id+":"+String(post.headline||"")).digest().readUInt32BE(0)&0x7fffffff;
+  const url="https://api.cloudflare.com/client/v4/accounts/"+encodeURIComponent(credentials.cloudflareAccountId)+"/ai/run/"+CLOUDFLARE_IMAGE_MODEL;
+  const response=await fetch(url,{
+    method:"POST",
+    headers:{"authorization":"Bearer "+credentials.cloudflareApiToken,"content-type":"application/json","accept":"application/json"},
+    body:JSON.stringify({prompt:buildNewsImagePrompt(post),steps:4,seed}),
+    signal:AbortSignal.timeout(90000),
+  });
+  const contentType=String(response.headers.get("content-type")||"").toLowerCase();
+  let bytes=null;
+  if(!response.ok) {
+    const body=await response.text();
+    throw new Error("Cloudflare Workers AI HTTP "+response.status+": "+body.slice(0,260));
+  }
+  if(contentType.includes("image/")) {
+    bytes=new Uint8Array(await response.arrayBuffer());
+  } else {
+    const data=await response.json().catch(()=>({}));
+    if(data?.success===false||data?.errors?.length) throw new Error("Cloudflare Workers AI: "+JSON.stringify(data.errors||data).slice(0,260));
+    const encoded=data?.result?.image||data?.image||data?.result?.data?.image;
+    if(typeof encoded!=="string"||!encoded) throw new Error("Cloudflare Workers AI returned no image data");
+    bytes=Buffer.from(encoded,"base64");
+  }
+  if(!bytes||bytes.byteLength<8000||bytes.byteLength>10*1024*1024) throw new Error("Cloudflare Workers AI returned an image with an invalid size");
+  log("cloudflare_news_image_generated",{postId:Number(post.id),bytes:bytes.byteLength,quota,seed,model:CLOUDFLARE_IMAGE_MODEL});
+  return {bytes,quota,seed};
+}
+function generatedImageCaption(post,urgent=false) {
+  return formatPhotoCaption(post,urgent)+"\n🖼️ <i>Иллюстрация создана ИИ</i>";
+}
+async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
+  if(cloudflareCredentials?.cloudflareApiToken&&cloudflareCredentials?.cloudflareAccountId) {
+    try {
+      const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
+      if(generated) {
+        try {
+          await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent));
+          log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),quota:generated.quota});
+          return true;
+        } catch(error) {
+          log("cloudflare_news_image_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
+        }
+      }
+    } catch(error) {
+      log("cloudflare_news_image_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,220)});
+    }
+  }
   if (post.media_url) {
     try {
       await sendTelegramPhoto(botToken,targetChannel,post.media_url,formatPhotoCaption(post,urgent));
@@ -458,11 +582,12 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false) {
   await sendTelegram(botToken,targetChannel,formatNews(post,urgent));
   return true;
 }
-async function publishUrgent(botToken,targetChannel) {
+
+async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
   const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
   let sent=0;
   for (const post of pending) {
-    await publishNewsCard(botToken,targetChannel,post,true);
+    await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
     sent++;
   }
@@ -495,7 +620,7 @@ async function publishDigestIfDue(config,credentials) {
   if (!posts.length) return 0;
   let sent=0;
   for (const post of posts) {
-    await publishNewsCard(credentials.botToken,config.target_channel,post,false);
+    await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
     sent++;
   }
@@ -538,7 +663,7 @@ async function runPublicationTick() {
   if(!claimed.length) return {published:0,waiting:true};
   const post=claimed[0];
   try {
-    await publishNewsCard(credentials.botToken,config.target_channel,post,false);
+    await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
     log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline});
     return {published:1,postId:Number(post.id)};
@@ -572,7 +697,7 @@ async function runTick() {
       if(aiWindowElapsed) ai=await analyzeBatch(credentials.openRouterKey,config);
       else log("ai_pacing_wait",{nextEligibleAt:new Date(new Date(lastAi).getTime()+32*60*1000).toISOString()});
     } else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
-    const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel);
+    const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel,credentials);
     const scheduledAssigned=await scheduleQueuedPosts();
     const result={ok:true,collection,ai,urgentPublished,scheduledAssigned};
     log("tick_complete",result);
@@ -657,7 +782,7 @@ async function runAiBacklogTick() {
         } else throw kyruneError;
       }
     } else ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
-    const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel):0;
+    const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel,credentials):0;
     const scheduledAssigned=await scheduleQueuedPosts();
     const after=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
     const remaining=Number(after[0]?.count||0);
