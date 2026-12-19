@@ -1054,13 +1054,13 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   for (const post of safePosts) {
     const item=byId.get(post.id); if (!item) continue;
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
-    const regions=languageFallback?"":(Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"");
     const sourceFallback=deriveSourceEditorialFallback(post);
     const rawLanguageRejected=isNonRussianEditorialItem(item);
     const sourceIsRussian=sourceFallbackIsRussian(sourceFallback.headline+" "+sourceFallback.summary);
     const languageFallback=rawLanguageRejected&&sourceIsRussian&&sourceFallback.headline.length>=18&&sourceFallback.summary.length>=65;
     const languageRejected=rawLanguageRejected&&!languageFallback;
     const isNews=item.is_news===true&&item.should_publish!==false&&!languageRejected;
+    const regions=languageFallback?"":(Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"");
     const modelHeadline=String(item.headline||"").trim();
     const headlineFallback=languageFallback||isPlaceholderEditorialHeadline(modelHeadline);
     const editorialHeadline=(headlineFallback?sourceFallback.headline:modelHeadline).slice(0,400);
