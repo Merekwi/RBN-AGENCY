@@ -663,12 +663,16 @@ function normalizeAiResult(content,posts) {
   const parsed=extractJson(content);
   let items=Array.isArray(parsed)?parsed:null;
   if(!items&&parsed&&typeof parsed==="object") {
-    const containers=["items","news_items","newsItems","news_feed","newsFeed","articles","results","news","stories","posts","data","output"];
+    const containers=["items","news_items","newsItems","news_feed","newsFeed","news_feed_analysis","newsFeedAnalysis","processed_entries","processedEntries","processed_articles","processedArticles","analysis_results","analysisResults","articles","results","news","stories","posts","data","output"];
     for(const key of containers) {
       const value=parsed[key];
       if(Array.isArray(value)) { items=value; break; }
       if(value&&typeof value==="object"&&Array.isArray(value.items)) { items=value.items; break; }
       if(value&&typeof value==="object"&&Array.isArray(value.news_items)) { items=value.news_items; break; }
+      if(value&&typeof value==="object"&&Array.isArray(value.processed_entries)) { items=value.processed_entries; break; }
+      if(value&&typeof value==="object"&&Array.isArray(value.processedEntries)) { items=value.processedEntries; break; }
+      if(value&&typeof value==="object"&&Array.isArray(value.articles)) { items=value.articles; break; }
+      if(value&&typeof value==="object"&&Array.isArray(value.results)) { items=value.results; break; }
     }
     if(!items&&(parsed.headline||parsed.title||parsed.summary||parsed.description||parsed.is_news!==undefined)) items=[parsed];
   }
