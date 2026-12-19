@@ -776,10 +776,8 @@ function storyTokenSet(value) {
   if(/поезд|железнодорож|train|railway/i.test(text)&&/пожар|возгоран|загорел|fire/i.test(text)&&/герман|фрг|germany/i.test(text)&&/\\b400\\b/.test(text))result.add("germany_train_fire_400");
   if(/хусит|houthis/i.test(text)&&/сауд|saudi/i.test(text)&&/электростан|power\\s+station/i.test(text))result.add("houthis_saudi_powerplants");
   if(/белгород|belgorod/i.test(text)&&/погиб|убит|killed/i.test(text)&&/(?:fpv|бпла|дрон|drone)/i.test(text)&&/автомобил|машин|car/i.test(text))result.add("belgorod_fpvd_car_fatality");
-  if(/франц|france/i.test(text)&&/протест|демонстрац|манифест|protest|demonstration/i.test(text)&&/рост.{0,12}цен|стоимост.{0,16}жизн|cost of living|prices?/i.test(text))result.add("france_cost_of_living_protests");
   if(/непал|nepal/i.test(text)&&/миротворц|peacekeeper/i.test(text)&&/израил|israel/i.test(text)&&/сир|syria/i.test(text)&&/погиб|гибел|killed|dead/i.test(text))result.add("nepal_israel_syria_peacekeepers_attack");
   if(/нетаньяху|netanyahu/i.test(text)&&/гади|эйзенкот|eisenkot/i.test(text)&&/тель.?авив|tel.?aviv/i.test(text)&&/митинг|протест|protest|rally/i.test(text))result.add("netanyahu_eisenkot_telaviv_rally");
-  if(/путин|putin/i.test(text)&&/орган.{0,16}безопасност|спецслужб|security services/i.test(text))result.add("putin_security_services_statement");
   return result;
 }
 function storyLocationSet(value) {
@@ -828,7 +826,7 @@ function findDuplicateStory(post,candidates) {
     const otherCombined=otherTitle+" "+otherBody+" "+String(candidate.regions||"");
     const otherTokens=storyTokenSet(otherCombined),otherLocations=storyLocationSet(candidate.regions||otherCombined),otherOutcome=storyOutcome(otherCombined);
     const shared=storyOverlap(tokens,otherTokens);
-    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","france_cost_of_living_protests","belgorod_fpvd_car_fatality","nepal_israel_syria_peacekeepers_attack","netanyahu_eisenkot_telaviv_rally","putin_security_services_statement"];
+    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","belgorod_fpvd_car_fatality","nepal_israel_syria_peacekeepers_attack","netanyahu_eisenkot_telaviv_rally"];
     if(specialTags.some(tag=>shared.shared.includes(tag)))return {id:candidate.id,score:100,reason:"same_specific_event"};
     if(locations.size&&otherLocations.size&&!locations.has([...otherLocations][0])&&![...locations].some(x=>otherLocations.has(x)))continue;
     if((outcome==="fatal_only"&&otherOutcome==="injury_only")||(outcome==="injury_only"&&otherOutcome==="fatal_only"))continue;
