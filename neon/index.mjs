@@ -1,0 +1,411 @@
+import { neon } from "./neon-driver.mjs";
+import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
+
+const sql = neon(process.env.DATABASE_URL);
+const APP_NAME = "RBN Agency";
+const DEFAULT_MODEL = "openrouter/free";
+const MAX_AI_BATCH = 8;
+const DAILY_AI_LIMIT = 45;
+const INTERNAL_PATH = "/internal/tick/" + createHash("sha256").update(process.env.SESSION_SECRET || "").digest("hex").slice(0, 40);
+const DIAGNOSTIC_PATH = "/internal/diagnostic/" + createHash("sha256").update((process.env.SESSION_SECRET || "") + ":diagnostic").digest("hex").slice(0, 40);
+const query = (text, params = []) => sql.query(text, params);
+const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
+const log = (event, data = {}) => console.log("[RBN]", event, JSON.stringify(data));
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of (header || "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx > 0) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+function safeEqual(a, b) {
+  const aa = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(b || ""));
+  return aa.length === bb.length && aa.length > 0 && timingSafeEqual(aa, bb);
+}
+function sessionCookie() {
+  const expires = String(Math.floor(Date.now() / 1000) + 86400);
+  const mac = createHmac("sha256", process.env.SESSION_SECRET || "").update(expires).digest("hex");
+  return expires + "." + mac;
+}
+function sessionValid(request) {
+  const parts = (parseCookies(request.headers.get("cookie")).rbn_session || "").split(".");
+  if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || Number(parts[0]) < Math.floor(Date.now()/1000)) return false;
+  const expected = createHmac("sha256", process.env.SESSION_SECRET || "").update(parts[0]).digest("hex");
+  return safeEqual(parts[1], expected);
+}
+async function requestBody(request) {
+  const text = await request.text();
+  if (!text) return {};
+  if ((request.headers.get("content-type") || "").includes("application/json")) return JSON.parse(text);
+  return Object.fromEntries(new URLSearchParams(text));
+}
+async function getConfig() {
+  const rows = await query("SELECT public_config, encrypted_secrets, updated_at FROM public.news_app_config WHERE id=true");
+  if (!rows.length) throw new Error("news_app_config row is missing");
+  return rows[0];
+}
+function keyCandidates(raw) {
+  const out = [];
+  if (!raw) return out;
+  const value = String(raw).trim();
+  const add = (b) => { if (b && b.length === 32 && !out.some((x) => x.equals(b))) out.push(b); };
+  if (/^[0-9a-fA-F]{64}$/.test(value)) add(Buffer.from(value, "hex"));
+  try { add(Buffer.from(value, "base64")); } catch {}
+  try { add(Buffer.from(value, "base64url")); } catch {}
+  add(Buffer.from(value, "utf8"));
+  add(createHash("sha256").update(value, "utf8").digest());
+  return out;
+}
+function decryptSecrets(encrypted) {
+  if (!encrypted) return {};
+  const parts = String(encrypted).split(".");
+  if (parts.length !== 3) throw new Error("Encrypted secret format is invalid");
+  const iv = Buffer.from(parts[0], "base64");
+  const tag = Buffer.from(parts[1], "base64");
+  const ciphertext = Buffer.from(parts[2], "base64");
+  if (iv.length !== 12 || tag.length !== 16) throw new Error("Encrypted secret dimensions are invalid");
+  for (const key of keyCandidates(process.env.CONFIG_ENCRYPTION_KEY)) {
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAuthTag(tag);
+      const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+      const parsed = JSON.parse(plain);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  throw new Error("Unable to decrypt saved credentials with configured encryption key");
+}
+function normalizeKey(key) { return String(key).toLowerCase().replace(/[^a-z0-9]/g, ""); }
+function pickSecret(secrets, names) {
+  const normalized = new Map(Object.entries(secrets || {}).map(([k,v]) => [normalizeKey(k),v]));
+  for (const name of names) {
+    const value = normalized.get(normalizeKey(name));
+    if (value !== undefined && value !== null && String(value).trim() !== "") return String(value).trim();
+  }
+  return "";
+}
+function getCredentials(secrets) {
+  return {
+    botToken: pickSecret(secrets, ["telegram_bot_token","telegramBotToken","bot_token","botToken","TELEGRAM_BOT_TOKEN","BOT_TOKEN","telegram_token"]),
+    openRouterKey: pickSecret(secrets, ["openrouter_api_key","openRouterApiKey","openrouter_key","openRouterKey","OPENROUTER_API_KEY","ai_api_key","model_api_key"]),
+    telegramApiId: pickSecret(secrets, ["telegram_api_id","telegramApiId","TELEGRAM_API_ID"]),
+    telegramApiHash: pickSecret(secrets, ["telegram_api_hash","telegramApiHash","TELEGRAM_API_HASH"]),
+  };
+}
+function htmlEscape(value) { return String(value ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
+function decodeEntities(value) {
+  return String(value || "").replace(/&nbsp;/gi," ").replace(/&amp;/gi,"&").replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/&lt;/gi,"<").replace(/&gt;/gi,">")
+    .replace(/&#(\d+);/g,(_,n)=>String.fromCodePoint(Number(n))).replace(/&#x([0-9a-f]+);/gi,(_,n)=>String.fromCodePoint(parseInt(n,16)));
+}
+function stripHtml(value) {
+  return decodeEntities(String(value||"").replace(/<br\s*\/?>/gi,"\n").replace(/<\/(?:p|div|li)>/gi,"\n").replace(/<[^>]*>/g,""))
+    .replace(/\u00a0/g," ").replace(/[ \t]+\n/g,"\n").replace(/\n{3,}/g,"\n\n").trim();
+}
+function sourceTitle(username) {
+  return ({rian_ru:"РИА Новости",tass_agency:"ТАСС",ukrinform_news:"Укрінформ",TheTimesOfIsrael2022:"The Times of Israel",AJENews_Official:"Al Jazeera English"})[username] || username;
+}
+function parseTelegramPosts(username, html) {
+  const matches = [...html.matchAll(/data-post="([^"\/]+)\/(\d+)"/g)];
+  const seen = new Set(), posts = [];
+  for (let i=0;i<matches.length;i++) {
+    const channelPart = matches[i][1], id = Number(matches[i][2]);
+    if (!Number.isSafeInteger(id) || seen.has(id)) continue;
+    seen.add(id);
+    const previous = html.lastIndexOf('class="tgme_widget_message_wrap', matches[i].index);
+    const start = previous >= 0 ? html.lastIndexOf("<div", previous) : matches[i].index;
+    const next = i+1<matches.length ? html.lastIndexOf('class="tgme_widget_message_wrap', matches[i+1].index) : -1;
+    const end = next>start ? html.lastIndexOf("<div",next) : html.length;
+    const block = html.slice(Math.max(0,start),end>start?end:html.length);
+    const tm = block.match(/<div\b[^>]*class="[^"]*\btgme_widget_message_text\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const text = stripHtml(tm ? tm[1] : "");
+    if (text.length<20) continue;
+    const dm = block.match(/<time\b[^>]*datetime="([^"]+)"/i);
+    const date = dm ? new Date(dm[1]) : new Date();
+    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id});
+  }
+  return posts.sort((a,b)=>a.message_id-b.message_id);
+}
+async function fetchSource(username) {
+  const response = await fetch("https://t.me/s/"+encodeURIComponent(username), {
+    headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.0)"},
+    signal:AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new Error("Telegram HTTP "+response.status);
+  return parseTelegramPosts(username,await response.text());
+}
+async function collectSources(config) {
+  const sources=Array.isArray(config.sources)?config.sources:[];
+  const summary={checked:0,failed:[],inserted:0,baselined:0};
+  for (const raw of sources) {
+    const username=String(raw).replace(/^@/,"").trim();
+    if (!/^[A-Za-z0-9_]{4,64}$/.test(username)) continue;
+    summary.checked++;
+    try {
+      const posts=await fetchSource(username);
+      if (!posts.length) continue;
+      const state=await query("SELECT last_message_id FROM public.news_source_state WHERE source=$1",[username]);
+      const newest=Math.max(...posts.map(p=>p.message_id));
+      if (!state.length) {
+        await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO NOTHING",[username,newest]);
+        summary.baselined++;
+        log("source_baselined",{source:username,last_message_id:newest});
+        continue;
+      }
+      const lastId=Number(state[0].last_message_id||0);
+      for (const post of posts.filter(p=>p.message_id>lastId)) {
+        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,status) VALUES($1,$2,$3,$4,$5,$6,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url]);
+        summary.inserted+=inserted.length;
+      }
+      await query("UPDATE public.news_source_state SET last_message_id=GREATEST(last_message_id,$2),updated_at=now() WHERE source=$1",[username,newest]);
+    } catch(error) {
+      summary.failed.push({source:username,error:String(error.message||error).slice(0,180)});
+      log("source_fetch_failed",{source:username,error:String(error.message||error).slice(0,180)});
+    }
+  }
+  return summary;
+}
+async function openRouterChat(apiKey,model,messages,maxTokens=2400) {
+  const response=await fetch("https://openrouter.ai/api/v1/chat/completions",{
+    method:"POST",
+    headers:{"authorization":"Bearer "+apiKey,"content-type":"application/json","http-referer":"https://rbn-agency.neon.tech","x-title":APP_NAME},
+    body:JSON.stringify({model:model||DEFAULT_MODEL,messages,temperature:0.15,max_tokens:maxTokens}),
+    signal:AbortSignal.timeout(90000),
+  });
+  const body=await response.text();
+  if (!response.ok) throw new Error("OpenRouter HTTP "+response.status+": "+body.slice(0,300));
+  const parsed=JSON.parse(body),content=parsed?.choices?.[0]?.message?.content;
+  if (!content) throw new Error("OpenRouter empty completion");
+  return content;
+}
+function extractJson(content) {
+  const fence=String.fromCharCode(96).repeat(3);
+  const text=String(content||"").replace(new RegExp("^"+fence+"(?:json)?","i"),"").replace(new RegExp(fence+"$"),"").trim();
+  const start=text.indexOf("{"),end=text.lastIndexOf("}");
+  if (start<0||end<=start) throw new Error("AI response did not contain JSON");
+  return JSON.parse(text.slice(start,end+1));
+}
+async function getQuota() {
+  const key="openrouter_daily_"+new Date().toISOString().slice(0,10);
+  const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
+  return {key,used:rows.length?Number(rows[0].value)||0:0};
+}
+async function setQuota(key,value) {
+  await query("INSERT INTO public.news_runtime_state(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()",[key,String(value)]);
+}
+function analysisPrompt(posts) {
+  return [
+    "Ты редактор международного новостного агентства. Анализируй только факты в сообщениях. Не додумывай детали и не превращай заявления сторон в установленные факты.",
+    "Верни только валидный JSON объект формата {\"items\":[...]}. Для каждого входного id верни один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary (2-3 предложения по-русски), why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean).",
+    "Отделяй факт публикации заявления от истинности заявления. Если источник сообщает слова чиновника, армии, ведомства или стороны конфликта, укажи, что это их заявление. Не используй «подтверждено», если другие независимые источники в переданном наборе не сообщают то же событие.",
+    "Оценивай международную значимость: конфликты, дипломатия, политика, санкции, выборы, безопасность, экономика и крупные международные события. Бытовые, рекламные, спортивные и развлекательные посты обычно помечай is_news=false.",
+    "Если два сообщения описывают одно событие, укажи duplicate_of у повторного и corroborating_sources у основного. Не считай перепечатку одного заявления независимым подтверждением.",
+    "importance 9-10 означает исключительное событие, требующее немедленного уведомления. Не злоупотребляй срочностью.",
+    "Сообщения: "+JSON.stringify(posts),
+  ].join("\n\n");
+}
+async function analyzeBatch(apiKey,config) {
+  const quota=await getQuota();
+  if (quota.used>=DAILY_AI_LIMIT) {log("ai_quota_reached",{used:quota.used,limit:DAILY_AI_LIMIT});return {analyzed:0,quota:quota.used,reason:"daily_limit"};}
+  const posts=await query("SELECT id,source,source_title,text,posted_at,url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+MAX_AI_BATCH);
+  if (!posts.length) return {analyzed:0,quota:quota.used};
+  const safePosts=posts.map(p=>({...p,id:Number(p.id),text:String(p.text||"").slice(0,3500)}));
+  const content=await openRouterChat(apiKey,config.model||DEFAULT_MODEL,[
+    {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
+    {role:"user",content:analysisPrompt(safePosts)},
+  ],3200);
+  const result=extractJson(content);
+  if (!Array.isArray(result.items)) throw new Error("AI response has no items array");
+  await setQuota(quota.key,quota.used+1);
+  let analyzed=0;
+  const byId=new Map(result.items.map(item=>[Number(item.id),item]));
+  for (const post of safePosts) {
+    const item=byId.get(post.id); if (!item) continue;
+    const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
+    const isNews=item.is_news===true&&item.should_publish!==false;
+    const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
+    const status=!isNews||importance<Number(config.min_importance||5)?"skipped":
+      (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
+    const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
+    const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
+    const fields={topic:String(item.topic||"Международные события").slice(0,120),headline:String(item.headline||"Новостное сообщение").slice(0,400),
+      summary:String(item.summary||post.text).slice(0,3000),why:String(item.why_it_matters||"").slice(0,1200),
+      claims:String(item.claims||"").slice(0,1200),uncertainties:String(item.uncertainties||"").slice(0,1200),
+      count:Math.max(1,Number(item.corroborating_sources)||1)};
+    if (item.duplicate_of) {
+      await query("UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,headline=$5,summary=$6,claims=$7,uncertainties=$8,corroborating_sources=$9,verification_status='duplicate',verification_summary='Повтор события из другого сообщения.',status='skipped' WHERE id=$1",
+        [post.id,importance,fields.topic,regions,fields.headline,fields.summary,fields.claims,fields.uncertainties,fields.count]);
+    } else {
+      await query("UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,urgency=$5,headline=$6,summary=$7,why_it_matters=$8,certainty=$9,corroborating_sources=$10,claims=$11,uncertainties=$12,verification_status=$13,verification_summary=$14,status=$15 WHERE id=$1",
+        [post.id,importance,fields.topic,regions,status==="urgent_pending"?"urgent":"normal",fields.headline,fields.summary,fields.why,certainty,fields.count,fields.claims,fields.uncertainties,verificationStatus,
+          fields.count>1?"Совпадения найдены в нескольких отслеживаемых каналах; независимость первоисточников автоматически не гарантируется.":"Один отслеживаемый источник; независимая внешняя проверка не выполнена.",status]);
+    }
+    analyzed++;
+  }
+  log("ai_batch_processed",{analyzed,quota:quota.used+1,model:config.model||DEFAULT_MODEL});
+  return {analyzed,quota:quota.used+1};
+}
+async function sendTelegram(botToken,chatId,text) {
+  if (!botToken) throw new Error("Telegram bot token missing");
+  if (!chatId) throw new Error("Target channel missing");
+  const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendMessage",{
+    method:"POST",headers:{"content-type":"application/json"},
+    body:JSON.stringify({chat_id:chatId,text:String(text).slice(0,4000),parse_mode:"HTML",disable_web_page_preview:true}),
+    signal:AbortSignal.timeout(30000),
+  });
+  const data=await response.json();
+  if (!response.ok||!data.ok) throw new Error("Telegram sendMessage failed: "+String(data.description||response.status).slice(0,200));
+  return data.result;
+}
+function formatNews(post,urgent=false) {
+  const source=htmlEscape(post.source_title||post.source||"Источник");
+  const certainty=post.certainty==="high"?"Высокая":post.certainty==="medium"?"Средняя":"Низкая";
+  const evidence=Number(post.corroborating_sources)>1?"Есть совпадения в нескольких отслеживаемых каналах":"Один источник, независимого подтверждения нет";
+  return (urgent?"🚨 <b>СРОЧНО</b>\n":"")+"<b>"+htmlEscape(post.headline||"Новость")+"</b>\n\n"+htmlEscape(post.summary||post.text||"")+
+    "\n\n<b>Почему важно:</b> "+htmlEscape(post.why_it_matters||"Событие может иметь международное значение.")+
+    "\n\n<b>Что сообщает источник:</b> "+htmlEscape(post.claims||"Подробности приводит исходный источник.")+
+    "\n<b>Что пока неизвестно:</b> "+htmlEscape(post.uncertainties||"Независимая проверка не выполнена.")+
+    "\n\n<b>Оценка уверенности:</b> "+certainty+"\n<b>Сопоставление:</b> "+evidence+
+    "\n<b>Источник:</b> <a href=\""+htmlEscape(post.url||"")+"\">"+source+"</a>"+
+    "\n<b>Дата:</b> "+htmlEscape(new Date(post.posted_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}));
+}
+async function publishUrgent(botToken,targetChannel) {
+  const pending=await query("SELECT id,source,source_title,text,posted_at,url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
+  let sent=0;
+  for (const post of pending) {
+    await sendTelegram(botToken,targetChannel,formatNews(post,true));
+    await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
+    sent++;
+  }
+  return sent;
+}
+async function getRuntime(key) {
+  const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
+  return rows.length?rows[0].value:null;
+}
+async function setRuntime(key,value) {
+  await query("INSERT INTO public.news_runtime_state(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()",[key,String(value)]);
+}
+function formatDigest(posts) {
+  const lines=["📰 <b>RBN Agency | Главные события</b>",""];
+  for (let i=0;i<posts.length;i++) {
+    const post=posts[i];
+    lines.push("<b>"+(i+1)+". "+htmlEscape(post.headline||"Новость")+"</b>");
+    lines.push(htmlEscape(post.summary||""));
+    if (post.why_it_matters) lines.push("<i>Важно:</i> "+htmlEscape(post.why_it_matters));
+    lines.push("<a href=\""+htmlEscape(post.url||"")+"\">Источник: "+htmlEscape(post.source_title||post.source)+"</a>","");
+  }
+  lines.push("<i>Сводка основана на публикациях отслеживаемых источников. Заявления сторон не считаются независимо подтверждёнными без отдельной проверки.</i>");
+  return lines.join("\n").slice(0,3900);
+}
+async function publishDigestIfDue(config,credentials) {
+  const key="last_digest_at",last=await getRuntime(key),now=Date.now();
+  if (last&&now-new Date(last).getTime()<Number(config.digest_interval_hours||4)*3600000) return 0;
+  const posts=await query("SELECT id,source,source_title,url,posted_at,headline,summary,why_it_matters FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 14");
+  if (!posts.length) {if(!last) await setRuntime(key,new Date().toISOString());return 0;}
+  await sendTelegram(credentials.botToken,config.target_channel,formatDigest(posts));
+  await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=ANY($1::bigint[])",[posts.map(p=>Number(p.id))]);
+  await setRuntime(key,new Date().toISOString());
+  log("digest_published",{count:posts.length});
+  return posts.length;
+}
+async function acquireLock() {
+  const rows=await query("UPDATE public.news_worker_lock SET locked_until=now()+interval '12 minutes' WHERE id=true AND locked_until<now() RETURNING id");
+  return rows.length>0;
+}
+async function releaseLock() { await query("UPDATE public.news_worker_lock SET locked_until='-infinity' WHERE id=true"); }
+async function runTick() {
+  if (!await acquireLock()) return {skipped:"worker_locked"};
+  try {
+    const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
+    if (!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized; encrypted secrets preserved");
+    const collection=await collectSources(config);
+    let ai={analyzed:0};
+    if (credentials.openRouterKey) ai=await analyzeBatch(credentials.openRouterKey,config);
+    else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
+    const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel);
+    const digestPublished=await publishDigestIfDue(config,credentials);
+    const result={ok:true,collection,ai,urgentPublished,digestPublished};
+    log("tick_complete",result);
+    return result;
+  } finally { await releaseLock(); }
+}
+async function diagnostic() {
+  const report={database:false,decrypt:false,telegram:false,openrouter:false,sources:{}};
+  await query("SELECT 1 AS ok");report.database=true;
+  const row=await getConfig(),secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
+  report.decrypt=true;
+  report.config={model:row.public_config?.model||DEFAULT_MODEL,channelConfigured:Boolean(row.public_config?.target_channel),
+    sourceCount:Array.isArray(row.public_config?.sources)?row.public_config.sources.length:0,
+    secretFields:Object.keys(secrets).map(normalizeKey),botTokenFound:Boolean(credentials.botToken),openRouterKeyFound:Boolean(credentials.openRouterKey),
+    telegramApiIdFound:Boolean(credentials.telegramApiId),telegramApiHashFound:Boolean(credentials.telegramApiHash)};
+  if (credentials.botToken) {
+    try {const response=await fetch("https://api.telegram.org/bot"+credentials.botToken+"/getMe",{signal:AbortSignal.timeout(15000)});const data=await response.json();report.telegram=Boolean(data.ok);report.telegramBot=data.ok?data.result.username:"getMe failed";}
+    catch(error){report.telegramError=String(error.message||error).slice(0,180);}
+  }
+  if (credentials.openRouterKey) {
+    try {const content=await openRouterChat(credentials.openRouterKey,row.public_config?.model||DEFAULT_MODEL,[{role:"user",content:"Ответь одним словом: OK"}],10);report.openrouter=Boolean(content);}
+    catch(error){report.openrouterError=String(error.message||error).slice(0,240);}
+  }
+  for (const source of (Array.isArray(row.public_config?.sources)?row.public_config.sources:[])) {
+    try {const posts=await fetchSource(String(source).replace(/^@/,""));report.sources[source]={ok:true,recentPosts:posts.length};}
+    catch(error){report.sources[source]={ok:false,error:String(error.message||error).slice(0,160)};}
+  }
+  log("diagnostic_complete",report);return report;
+}
+function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал дайджеста, часы</label><input id=\"digest_interval_hours\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.queued+' в дайджесте · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / 45';el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_hours','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_hours:Number(el('digest_interval_hours').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
+
+async function apiStatus(request) {
+  if (!sessionValid(request)) return json({authenticated:false},401);
+  const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
+  const counts={new:0,queued:0,published:0,skipped:0,urgent_pending:0};
+  for (const row of rows) counts[row.status]=Number(row.count);
+  const configRow=await getConfig(),secrets=decryptSecrets(configRow.encrypted_secrets),creds=getCredentials(secrets),quota=await getQuota();
+  return json({authenticated:true,database:true,botToken:Boolean(creds.botToken),openRouterKey:Boolean(creds.openRouterKey),
+    model:configRow.public_config?.model||DEFAULT_MODEL,channel:configRow.public_config?.target_channel||"",posts:counts,
+    aiRequests:quota.used,sources:Array.isArray(configRow.public_config?.sources)?configRow.public_config.sources:[]});
+}
+async function handle(request) {
+  const url=new URL(request.url),path=url.pathname;
+  if (path==="/"||path==="/setup") return new Response(setupHtml(),{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store"}});
+  if (path==="/health") {
+    try {await query("SELECT 1 AS ok");const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
+      return json({ok:true,database:true,service:APP_NAME,version:"2.0.0",counts:Object.fromEntries(rows.map(r=>[r.status,Number(r.count)]))});}
+    catch(error){return json({ok:false,error:String(error.message||error).slice(0,180)},503);}
+  }
+  if (path==="/api/login"&&request.method==="POST") {
+    const body=await requestBody(request);
+    if (!safeEqual(body.password,process.env.SETUP_PASSWORD)) return json({error:"Неверный пароль"},401);
+    return json({ok:true},200,{"set-cookie":"rbn_session="+encodeURIComponent(sessionCookie())+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400"});
+  }
+  if (path==="/api/logout"&&request.method==="POST") return json({ok:true},200,{"set-cookie":"rbn_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"});
+  if (path==="/api/status") return apiStatus(request);
+  if (path==="/api/config"&&request.method==="GET") {
+    if (!sessionValid(request)) return json({error:"Требуется вход"},401);
+    const row=await getConfig();return json(row.public_config||{});
+  }
+  if (path==="/api/config"&&request.method==="POST") {
+    if (!sessionValid(request)) return json({error:"Требуется вход"},401);
+    const body=await requestBody(request),row=await getConfig(),cfg={...(row.public_config||{})};
+    if (typeof body.target_channel==="string") cfg.target_channel=body.target_channel.trim();
+    if (Array.isArray(body.sources)) cfg.sources=body.sources.map(v=>String(v).replace(/^@/,"").trim()).filter(Boolean).slice(0,40);
+    if (typeof body.model==="string"&&body.model.trim()) cfg.model=body.model.trim();
+    for (const key of ["digest_interval_hours","min_importance","urgent_importance","poll_interval_minutes"]) if (body[key]!==undefined) cfg[key]=Number(body[key]);
+    cfg.model=cfg.model||DEFAULT_MODEL;
+    await query("UPDATE public.news_app_config SET public_config=$1::jsonb,updated_at=now() WHERE id=true",[JSON.stringify(cfg)]);
+    return json({ok:true,config:cfg});
+  }
+  if (path===DIAGNOSTIC_PATH&&request.method==="POST") {
+    try {return json(await diagnostic());}
+    catch(error){log("diagnostic_failed",{error:String(error.message||error).slice(0,240)});return json({ok:false,error:String(error.message||error).slice(0,240)},500);}
+  }
+  if (path===INTERNAL_PATH&&request.method==="POST") {
+    try {return json(await runTick());}
+    catch(error){log("tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
+  }
+  return json({error:"Not found"},404);
+}
+export default {fetch:handle};
