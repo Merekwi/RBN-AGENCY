@@ -113,8 +113,25 @@ function stripHtml(value) {
   return decodeEntities(String(value||"").replace(/<br\s*\/?>/gi,"\n").replace(/<\/(?:p|div|li)>/gi,"\n").replace(/<[^>]*>/g,""))
     .replace(/\u00a0/g," ").replace(/[ \t]+\n/g,"\n").replace(/\n{3,}/g,"\n\n").trim();
 }
+function extractTelegramMedia(block) {
+  const patterns = [
+    /background-image\\s*:\\s*url\\(\\s*['"]?(https?:\\/\\/[^)'"]+)/i,
+    /<video\\b[^>]*\\bposter=['"](https?:\\/\\/[^'"]+)/i,
+    /<img\\b[^>]*\\bsrc=['"](https?:\\/\\/[^'"]+)/i
+  ];
+  for (const pattern of patterns) {
+    const match = String(block||"").match(pattern);
+    if (!match) continue;
+    const candidate = decodeEntities(match[1]).trim();
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "https:" && candidate.length < 1800) return candidate;
+    } catch {}
+  }
+  return null;
+}
 function sourceTitle(username) {
-  return ({rian_ru:"РИА Новости",tass_agency:"ТАСС",ukrinform_news:"Укрінформ",TheTimesOfIsrael2022:"The Times of Israel",AJENews_Official:"Al Jazeera English"})[username] || username;
+  return ({rian_ru:"РИА Новости",tass_agency:"ТАСС",ukrinform_news:"Укрінформ",TheTimesOfIsrael2022:"The Times of Israel",AJENews_Official:"Al Jazeera English",toporlive:"Топор Live"})[username] || username;
 }
 function parseTelegramPosts(username, html) {
   const matches = [...html.matchAll(/data-post="([^"\/]+)\/(\d+)"/g)];
@@ -133,7 +150,7 @@ function parseTelegramPosts(username, html) {
     if (text.length<20) continue;
     const dm = block.match(/<time\b[^>]*datetime="([^"]+)"/i);
     const date = dm ? new Date(dm[1]) : new Date();
-    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id});
+    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block)});
   }
   return posts.sort((a,b)=>a.message_id-b.message_id);
 }
@@ -210,8 +227,8 @@ async function collectSources(config) {
       }
       const lastId=Number(state[0].last_message_id||0);
       for (const post of posts.filter(p=>p.message_id>lastId)) {
-        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,status) VALUES($1,$2,$3,$4,$5,$6,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
-          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url]);
+        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null]);
         summary.inserted+=inserted.length;
       }
       await query("UPDATE public.news_source_state SET last_message_id=GREATEST(last_message_id,$2),updated_at=now() WHERE source=$1",[username,newest]);
@@ -324,7 +341,7 @@ async function sendTelegram(botToken,chatId,text) {
   if (!chatId) throw new Error("Target channel missing");
   const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendMessage",{
     method:"POST",headers:{"content-type":"application/json"},
-    body:JSON.stringify({chat_id:chatId,text:String(text).slice(0,4000),parse_mode:"HTML",disable_web_page_preview:true}),
+    body:JSON.stringify({chat_id:chatId,text:String(text).slice(0,4000),parse_mode:"HTML",link_preview_options:{is_disabled:false,prefer_large_media:true}}),
     signal:AbortSignal.timeout(30000),
   });
   const data=await response.json();
@@ -333,21 +350,60 @@ async function sendTelegram(botToken,chatId,text) {
 }
 function formatNews(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
-  const certainty=post.certainty==="high"?"Высокая":post.certainty==="medium"?"Средняя":"Низкая";
-  const evidence=Number(post.corroborating_sources)>1?"Есть совпадения в нескольких отслеживаемых каналах":"Один источник, независимого подтверждения нет";
-  return (urgent?"🚨 <b>СРОЧНО</b>\n":"")+"<b>"+htmlEscape(post.headline||"Новость")+"</b>\n\n"+htmlEscape(post.summary||post.text||"")+
-    "\n\n<b>Почему важно:</b> "+htmlEscape(post.why_it_matters||"Событие может иметь международное значение.")+
-    "\n\n<b>Что сообщает источник:</b> "+htmlEscape(post.claims||"Подробности приводит исходный источник.")+
-    "\n<b>Что пока неизвестно:</b> "+htmlEscape(post.uncertainties||"Независимая проверка не выполнена.")+
-    "\n\n<b>Оценка уверенности:</b> "+certainty+"\n<b>Сопоставление:</b> "+evidence+
-    "\n<b>Источник:</b> <a href=\""+htmlEscape(post.url||"")+"\">"+source+"</a>"+
-    "\n<b>Дата:</b> "+htmlEscape(new Date(post.posted_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}));
+  const certainty=post.certainty==="high"?"высокая":post.certainty==="medium"?"средняя":"низкая";
+  const evidence=Number(post.corroborating_sources)>1?"есть совпадения в нескольких каналах":"пока один источник";
+  const stamp=htmlEscape(new Date(post.posted_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}));
+  const link=htmlEscape(post.url||"");
+  return (urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b>")+
+    "\\n\\n<b>"+htmlEscape(post.headline||"Новость")+"</b>"+
+    "\\n\\n"+htmlEscape(post.summary||post.text||"")+
+    (post.why_it_matters?"\\n\\n💡 <b>Почему это важно:</b> "+htmlEscape(post.why_it_matters):"")+
+    "\\n\\n🔎 <b>Источник:</b> <a href=\\""+link+"\\">"+source+"</a>"+
+    "\\n🧾 <b>Проверка:</b> "+evidence+" · уверенность "+certainty+
+    "\\n🕒 <b>Время:</b> "+stamp+
+    "\\n\\n<i>RBN Agency · Новости без домыслов</i>";
+}
+function formatPhotoCaption(post,urgent=false) {
+  const source=htmlEscape(post.source_title||post.source||"Источник");
+  const link=htmlEscape(post.url||"");
+  const date=htmlEscape(new Date(post.posted_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}));
+  const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
+  const summary=htmlEscape(String(post.summary||post.text||"").slice(0,440));
+  const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
+  return (urgent?"🚨 <b>СРОЧНО · RBN AGENCY</b>":"📰 <b>RBN AGENCY</b>")+
+    "\\n\\n<b>"+headline+"</b>\\n\\n"+summary+
+    "\\n\\n🔎 <a href=\\""+link+"\\">Источник: "+source+"</a>"+
+    "\\n🧾 Проверка: "+check+" · "+date;
+}
+async function sendTelegramPhoto(botToken,chatId,photo,caption) {
+  if (!/^https:\\/\\//i.test(String(photo||""))) throw new Error("Invalid media URL");
+  const response=await fetch("https://api.telegram.org/bot"+botToken+"/sendPhoto",{
+    method:"POST",headers:{"content-type":"application/json"},
+    body:JSON.stringify({chat_id:chatId,photo,caption:String(caption).slice(0,1000),parse_mode:"HTML"}),
+    signal:AbortSignal.timeout(30000),
+  });
+  const data=await response.json();
+  if (!response.ok||!data.ok) throw new Error("Telegram sendPhoto failed: "+String(data.description||response.status).slice(0,180));
+  return data.result;
+}
+async function publishNewsCard(botToken,targetChannel,post,urgent=false) {
+  if (post.media_url) {
+    try {
+      await sendTelegramPhoto(botToken,targetChannel,post.media_url,formatPhotoCaption(post,urgent));
+      log("news_photo_published",{source:post.source,postId:Number(post.id)});
+      return true;
+    } catch(error) {
+      log("news_photo_fallback",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,160)});
+    }
+  }
+  await sendTelegram(botToken,targetChannel,formatNews(post,urgent));
+  return true;
 }
 async function publishUrgent(botToken,targetChannel) {
-  const pending=await query("SELECT id,source,source_title,text,posted_at,url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
+  const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
   let sent=0;
   for (const post of pending) {
-    await sendTelegram(botToken,targetChannel,formatNews(post,true));
+    await publishNewsCard(botToken,targetChannel,post,true);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
     sent++;
   }
@@ -375,13 +431,17 @@ function formatDigest(posts) {
 async function publishDigestIfDue(config,credentials) {
   const key="last_digest_at",last=await getRuntime(key),now=Date.now();
   if (last&&now-new Date(last).getTime()<Number(config.digest_interval_hours||4)*3600000) return 0;
-  const posts=await query("SELECT id,source,source_title,url,posted_at,headline,summary,why_it_matters FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 14");
+  const posts=await query("SELECT id,source,source_title,text,url,media_url,posted_at,headline,summary,why_it_matters,certainty,corroborating_sources FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 8");
   if (!posts.length) {if(!last) await setRuntime(key,new Date().toISOString());return 0;}
-  await sendTelegram(credentials.botToken,config.target_channel,formatDigest(posts));
-  await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=ANY($1::bigint[])",[posts.map(p=>Number(p.id))]);
+  let sent=0;
+  for (const post of posts) {
+    await publishNewsCard(credentials.botToken,config.target_channel,post,false);
+    await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
+    sent++;
+  }
   await setRuntime(key,new Date().toISOString());
-  log("digest_published",{count:posts.length});
-  return posts.length;
+  log("digest_cards_published",{count:sent,withMedia:posts.filter(p=>p.media_url).length});
+  return sent;
 }
 async function acquireLock() {
   const rows=await query("UPDATE public.news_worker_lock SET locked_until=now()+interval '12 minutes' WHERE id=true AND locked_until<now() RETURNING id");
@@ -457,7 +517,7 @@ async function diagnostic() {
     try {
       const clean=String(source).replace(/^@/,"");
       const posts=await fetchSource(clean);
-      const item={ok:true,recentPosts:posts.length};
+      const item={ok:true,recentPosts:posts.length,postsWithMedia:posts.filter(p=>p.media_url).length};
       if (!posts.length) {
         const response=await fetch("https://t.me/s/"+encodeURIComponent(clean),{headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.0)"},signal:AbortSignal.timeout(15000)});
         const html=await response.text();
