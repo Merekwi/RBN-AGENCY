@@ -6,8 +6,6 @@ const APP_NAME = "RBN Agency";
 const DEFAULT_MODEL = "openrouter/free";
 const MAX_AI_BATCH = 8;
 const DAILY_AI_LIMIT = 45;
-const INTERNAL_PATH = "/internal/tick/" + createHash("sha256").update(process.env.SESSION_SECRET || "").digest("hex").slice(0, 40);
-const DIAGNOSTIC_PATH = "/internal/diagnostic/" + createHash("sha256").update((process.env.SESSION_SECRET || "") + ":diagnostic").digest("hex").slice(0, 40);
 const query = (text, params = []) => sql.query(text, params);
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
 const log = (event, data = {}) => console.log("[RBN]", event, JSON.stringify(data));
@@ -46,6 +44,10 @@ async function getConfig() {
   const rows = await query("SELECT public_config, encrypted_secrets, updated_at FROM public.news_app_config WHERE id=true");
   if (!rows.length) throw new Error("news_app_config row is missing");
   return rows[0];
+}
+async function internalRouteToken() {
+  const rows = await query("SELECT value FROM public.news_runtime_state WHERE key=$1", ["rbn_internal_route"]);
+  return rows.length ? String(rows[0].value) : "";
 }
 function keyCandidates(raw) {
   const out = [];
@@ -398,11 +400,12 @@ async function handle(request) {
     await query("UPDATE public.news_app_config SET public_config=$1::jsonb,updated_at=now() WHERE id=true",[JSON.stringify(cfg)]);
     return json({ok:true,config:cfg});
   }
-  if (path===DIAGNOSTIC_PATH&&request.method==="POST") {
+  const routeToken = await internalRouteToken();
+  if (routeToken && path==="/internal/diagnostic/"+routeToken && request.method==="POST") {
     try {return json(await diagnostic());}
     catch(error){log("diagnostic_failed",{error:String(error.message||error).slice(0,240)});return json({ok:false,error:String(error.message||error).slice(0,240)},500);}
   }
-  if (path===INTERNAL_PATH&&request.method==="POST") {
+  if (routeToken && path==="/internal/tick/"+routeToken && request.method==="POST") {
     try {return json(await runTick());}
     catch(error){log("tick_failed",{error:String(error.message||error).slice(0,300)});return json({ok:false,error:String(error.message||error).slice(0,300)},500);}
   }
