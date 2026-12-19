@@ -15,7 +15,7 @@ The Neon Function needs the following existing secrets. They are stored in Neon 
 The database stores public settings in `news_app_config.public_config` and encrypted credentials in `news_app_config.encrypted_secrets`. The current app preserves the encrypted value; it does not print or export credential contents.
 
 ## Collection and AI policy
-- Poll public Telegram preview pages (t.me/s/<channel>) on the Neon cron trigger.
+- Poll public Telegram preview pages (t.me/s/<channel>) on the Neon cron trigger. If the RIA News preview is blocked from the function environment, use the official RIA RSS feed `https://ria.ru/export/rss2/archive/index.xml` as a fallback.
 - First successful poll of a new source establishes a cursor; historic posts are not backfilled into the news channel.
 - New messages are saved with source/message deduplication.
 - OpenRouter model is read from saved public config. Use `openrouter/free` for the free router.
