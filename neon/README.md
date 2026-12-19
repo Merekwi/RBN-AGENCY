@@ -41,7 +41,7 @@ The database stores public settings in `news_app_config.public_config` and encry
 The Neon Function Trigger should call:
 - Function slug: `rbnagency`
 - `news-collector-1m`: private `/internal/collect/<token>` path, every minute (`* * * * *` UTC).
-- `news-ai-worker-5m`: private `/internal/ai-boost/<token>` path, every five minutes (`*/5 * * * *` UTC).
+- `news-ai-worker-1m`: private `/internal/ai-boost/<token>` path, every minute (`* * * * *` UTC). The worker respects the daily provider budget and processes one bounded batch per run.
 - `news-publisher-1m`: private `/internal/publish/<token>` path, every minute (`* * * * *` UTC).
 - `news-daily-digest-22-moscow`: every five minutes during 19:00–19:55 UTC; runs only when Moscow local time is 22:xx. Moscow does not switch to daylight saving time.
 
