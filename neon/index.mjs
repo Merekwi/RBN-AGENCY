@@ -474,7 +474,9 @@ async function apiStatus(request) {
     aiRequests:quota.used,sources:Array.isArray(configRow.public_config?.sources)?configRow.public_config.sources:[]});
 }
 async function handle(request) {
-  const url=new URL(request.url),path=(url.pathname||"/").replace(/\\/+$/,"")||"/";
+  const url=new URL(request.url);
+  let path=String(url.pathname||"/");
+  while (path.length>1 && path.endsWith("/")) path=path.slice(0,-1);
   if (path==="/"||path==="/setup") return new Response(setupHtml(),{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store"}});
   if (path==="/health") {
     try {await query("SELECT 1 AS ok");const rows=await query("SELECT status,count(*)::int AS count FROM public.news_posts GROUP BY status");
