@@ -19,7 +19,7 @@ const KYRUNE_POOL_DAILY_LIMIT = 100;
 const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT;
 const KYRUNE_PUBLIC_CHAT_URL = "https://br-divine-mud-bg4yk8bu-eroapi.compute.c-9.eu-central-1.aws.neon.tech/api/ero/public-chat";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
-const CLOUDFLARE_IMAGE_DAILY_LIMIT = 150;
+const CLOUDFLARE_IMAGE_DAILY_LIMIT = 20;
 const query = (text, params = []) => getSqlClient().query(text, params);
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
 const log = (event, data = {}) => console.log("[RBN]", event, JSON.stringify(data));
@@ -697,25 +697,38 @@ function isNonRussianEditorialItem(item) {
   });
 }
 function normalizeNewsTopic(value,headline="",summary="") {
-  const text=(String(value||"")+" "+String(headline||"")+" "+String(summary||""))
-    .toLowerCase().replace(/ё/g,"е");
-  if(/спорт|sport|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол/.test(text)) return "Спорт";
-  if(/пожар|fire|авари|accident|incident|происшеств|дтп|взрыв|эвакуац|rescue|спасател|crime|криминал/.test(text)) return "Происшествия";
-  if(/эконом|econom|business|бизнес|рынок|market|цены|prices|инфляц|инвестиц|компани|предприним/.test(text)) return "Экономика и бизнес";
-  if(/наук|science|технолог|technolog|исследован|искусственн.{0,8}интеллект|\bai\b|космос|astronomy/.test(text)) return "Наука и технологии";
-  if(/культур|culture|music|музык|кино|film|театр|искусств|art|литератур/.test(text)) return "Культура";
-  if(/образован|education|школ|университет|студент|экзамен/.test(text)) return "Образование";
-  if(/здоров|health|медицин|медицина|hospital|врач|лекарств|эпидем/.test(text)) return "Здоровье";
-  if(/транспорт|transport|авиац|airport|аэропорт|железнодорож|railway|поезд|автобус|метро/.test(text)) return "Транспорт";
-  if(/погод|weather|климат|температур|шторм|ураган|снегопад|наводнен/.test(text)) return "Погода";
-  if(/право|law|court|суд|закон|законопроект|прокуратур|следств|арест|приговор/.test(text)) return "Право и суды";
-  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(text)) return "Политика";
-  if(/общество|society|обществен|жител|миграц|мигрант|пенси|труд|работник|жкх|коммунал|социал/.test(text)) return "Общество";
+  const content=(String(headline||"")+" "+String(summary||"")).toLowerCase().replace(/ё/g,"е");
+  const proposed=String(value||"").toLowerCase().replace(/ё/g,"е");
+  if(/домашн.{0,14}насил|сексуальн.{0,12}насил|обвинил.{0,50}(?:насил|напад)|прокуратур.{0,50}обвини|уголовн.{0,12}дел|приговор|судебн.{0,12}иск/.test(content)) return "Право и суды";
+  if(/грипп|орви|симптом.{0,24}(?:болезн|заболеван|инфекц)|вирусолог|эпидем|вакцин|инфекционн.{0,12}заболеван|медицинск.{0,12}помощ/.test(content)) return "Здоровье";
+  if(/сокращ.{0,24}рабоч.{0,12}дн|рабоч.{0,12}дн.{0,24}сокращ|шестидневн.{0,12}недел|выходн.{0,12}дн|рабоч.{0,12}недел/.test(content)) return "Общество";
+  if(/спорт|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол|матч.{0,18}(?:чемпионат|турнир)|чемпионат.{0,18}(?:мира|россии|европы)/.test(content)) return "Спорт";
+  if(/пожар|fire|авари[яи]|accident|incident|происшеств|дтп|взрыв|эвакуац|rescue|спасател|криминал/.test(content)) return "Происшествия";
+  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним|налог|ндфл|акци|доход.{0,14}(?:евро|рубл|доллар)/.test(content)) return "Экономика и бизнес";
+  if(/наук|science|технолог|technolog|исследован|искусственн.{0,8}интеллект|\bai\b|космос|astronomy|уязвимост.{0,20}(?:программ|приложен|систем)|кибератак|хакер/.test(content)) return "Наука и технологии";
+  if(/культур|culture|music|музык|кино|film|театр|искусств|литератур/.test(content)) return "Культура";
+  if(/образован|education|школ|университет|студент|экзамен|егэ/.test(content)) return "Образование";
+  if(/здоров|health|медицин|hospital|врач|лекарств|болезн|заболеван/.test(content)) return "Здоровье";
+  if(/транспорт|transport|авиац|airport|аэропорт|железнодорож|railway|поезд|автобус|метро/.test(content)) return "Транспорт";
+  if(/погод|weather|климат|температур|шторм|ураган|снегопад|наводнен/.test(content)) return "Погода";
+  if(/право|law|court|суд|закон|законопроект|прокуратур|следств|арест|приговор|обвинен/.test(content)) return "Право и суды";
+  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(content)) return "Политика";
+  if(/общество|society|обществен|жител|миграц|мигрант|пенси|труд|работник|жкх|коммунал|социал/.test(content)) return "Общество";
+  if(/спорт|sport|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол/.test(proposed)) return "Спорт";
+  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(proposed)) return "Политика";
+  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним/.test(proposed)) return "Экономика и бизнес";
+  if(/образован|education|школ|университет|студент|экзамен/.test(proposed)) return "Образование";
+  if(/культур|culture|music|музык|кино|film|театр|искусств|литератур/.test(proposed)) return "Культура";
+  if(/здоров|health|медицин|hospital|врач|лекарств|эпидем/.test(proposed)) return "Здоровье";
+  if(/право|law|court|суд|закон|прокуратур|следств|арест|приговор/.test(proposed)) return "Право и суды";
+  if(/происшеств|crime|криминал|пожар|авари|дтп|взрыв/.test(proposed)) return "Происшествия";
+  if(/транспорт|transport|airport|аэропорт|поезд|автобус|метро/.test(proposed)) return "Транспорт";
+  if(/погод|weather|климат|шторм|ураган|снег/.test(proposed)) return "Погода";
+  if(/общество|society|обществен|жител|миграц|пенси|труд|работник|социал/.test(proposed)) return "Общество";
   const original=String(value||"").replace(/\s+/g," ").trim();
   if(original&&/[А-Яа-яЁё]/.test(original)) return original.slice(0,48);
   return "Новости";
 }
-
 function analysisPrompt(posts) {
   return [
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
@@ -1363,6 +1376,48 @@ function commonsSemanticTokens(value) {
   }
   return out;
 }
+const IMAGE_PERSON_ENTITIES=[
+  {key:"macron",pattern:/макрон\w*|macron\b/i,query:"Emmanuel Macron",aliases:["macron","makron"]},
+  {key:"aliyev",pattern:/али[её]в\w*|aliyev\b|aliev\b/i,query:"Ilham Aliyev",aliases:["aliyev","aliev"]},
+  {key:"putin",pattern:/путин\w*|putin\b/i,query:"Vladimir Putin",aliases:["putin"]},
+  {key:"trump",pattern:/трамп\w*|trump\b/i,query:"Donald Trump",aliases:["trump"]},
+  {key:"netanyahu",pattern:/нетаньяху|netanyahu\b/i,query:"Benjamin Netanyahu",aliases:["netanyahu","netaniahu"]},
+  {key:"zelensky",pattern:/зеленск\w*|zelensky\b|zelenski\b/i,query:"Volodymyr Zelensky",aliases:["zelensky","zelenski"]},
+  {key:"zaluzhny",pattern:/залужн\w*|zaluzhny\b/i,query:"Valerii Zaluzhnyi",aliases:["zaluzhny","zaluzhnyi"]},
+  {key:"lavrov",pattern:/лавров\w*|lavrov\b/i,query:"Sergey Lavrov",aliases:["lavrov"]},
+  {key:"vance",pattern:/вэнс\w*|vance\b/i,query:"JD Vance",aliases:["vance"]},
+  {key:"rubio",pattern:/рубио\w*|rubio\b/i,query:"Marco Rubio",aliases:["rubio"]},
+  {key:"musk",pattern:/маск\w*|musk\b/i,query:"Elon Musk",aliases:["musk"]},
+  {key:"gates",pattern:/гейтс\w*|gates\b/i,query:"Bill Gates",aliases:["gates"]},
+  {key:"fico",pattern:/фицо\w*|fico\b/i,query:"Robert Fico",aliases:["fico"]},
+  {key:"orban",pattern:/орбан\w*|orban\b/i,query:"Viktor Orban",aliases:["orban"]},
+  {key:"erdogan",pattern:/эрдоган\w*|erdogan\b/i,query:"Recep Tayyip Erdogan",aliases:["erdogan"]},
+  {key:"lukashenko",pattern:/лукашенк\w*|lukashenko\b/i,query:"Alexander Lukashenko",aliases:["lukashenko"]},
+  {key:"ben-gvir",pattern:/бен.?гвир\w*|ben.?gvir\b/i,query:"Itamar Ben-Gvir",aliases:["ben gvir","ben-gvir"]},
+  {key:"mironov",pattern:/миронов\w*|mironov\b/i,query:"Sergey Mironov",aliases:["mironov"]},
+  {key:"antony",pattern:/антони\w*|antony\b/i,query:"Antony footballer",aliases:["antony"]},
+  {key:"trusova",pattern:/трусов\w*|trusova\b/i,query:"Alexandra Trusova",aliases:["trusova"]},
+  {key:"safonov",pattern:/сафонов\w*|safonov\b/i,query:"Matvey Safonov",aliases:["safonov"]},
+  {key:"dorofeyev",pattern:/дорофеев\w*|dorofeyev\b|dorofeev\b/i,query:"Pavel Dorofeyev",aliases:["dorofeyev","dorofeev"]},
+  {key:"kolomuani",pattern:/коло.?муани|kolo.?muani\b/i,query:"Randal Kolo Muani",aliases:["kolo muani","kolomuani"]}
+];
+function primaryNamedImageSubject(post) {
+  const headline=String(post?.headline||"");
+  let best=null;
+  for(const person of IMAGE_PERSON_ENTITIES) {
+    const match=person.pattern.exec(headline);
+    if(match&&(!best||match.index<best.index)) best={...person,index:match.index};
+  }
+  return best;
+}
+function imageMetadataNamesPerson(value,person) {
+  if(!person) return true;
+  const normalized=" "+transliterateImageText(String(value||"")).replace(/\s+/g," ")+" ";
+  return person.aliases.some(alias=>{
+    const needle=" "+transliterateImageText(alias).replace(/\s+/g," ")+" ";
+    return needle.length>2&&normalized.includes(needle);
+  });
+}
 function transliterateImageText(value) {
   const map={а:"a",б:"b",в:"v",г:"g",д:"d",е:"e",ё:"yo",ж:"zh",з:"z",и:"i",й:"y",к:"k",л:"l",м:"m",н:"n",о:"o",п:"p",р:"r",с:"s",т:"t",у:"u",ф:"f",х:"kh",ц:"ts",ч:"ch",ш:"sh",щ:"shch",ъ:"",ы:"y",ь:"",э:"e",ю:"yu",я:"ya"};
   return String(value||"").toLowerCase().replace(/[а-яё]/g,letter=>map[letter]??letter).replace(/[^a-z0-9 -]/g," ").replace(/\s+/g," ").trim();
@@ -1377,6 +1432,7 @@ function buildExpandedImageQueries(post,limit=6) {
   const events=[...new Set(semantic.filter(token=>eventTerms.has(token)))];
   const places=[...new Set(semantic.filter(token=>placeTerms.has(token)))];
   const concepts=semantic.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token));
+  const person=primaryNamedImageSubject(post);
   const capitalized=[...new Set((headline.match(/[А-ЯЁ][а-яё-]{2,}/g)||[]).map(x=>transliterateImageText(x)))].filter(x=>x.length>2).slice(1,4);
   const latinNames=[...new Set((sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[]).map(x=>x.toLowerCase()))].filter(x=>!COMMONS_STOPWORDS.has(x)).slice(0,4);
   const transliteratedHeadline=transliterateImageText(headline).split(" ").filter(x=>x.length>3&&!COMMONS_STOPWORDS.has(x)).slice(0,5).join(" ");
@@ -1385,6 +1441,10 @@ function buildExpandedImageQueries(post,limit=6) {
     const value=parts.filter(Boolean).join(" ").replace(/\s+/g," ").trim();
     if(value&&value.length>=4&&!queries.includes(value)) queries.push(value);
   };
+  if(person) {
+    add([person.query,"portrait"]);
+    add([person.query]);
+  }
   if(events.length&&places.length) add([events[0],places[0]]);
   if(events.length>1&&places.length) add([events[1],places[0]]);
   if(events.length&&concepts.length) add([events[0],concepts[0],places[0]]);
@@ -1393,7 +1453,7 @@ function buildExpandedImageQueries(post,limit=6) {
   if(latinNames.length&&events.length) add([latinNames.slice(0,2).join(" "),events[0],places[0]]);
   if(latinNames.length>1) add(latinNames.slice(0,3));
   if(places.length&&concepts.length) add([concepts[0],places[0]]);
-  if(transliteratedHeadline) add([transliteratedHeadline,places[0]]);
+  if(transliteratedHeadline&&!person) add([transliteratedHeadline,places[0]]);
   if(!queries.length) add(imageSearchTokens(sourceText,7));
   if(queries.length<3) add([...imageSearchTokens(headline,5),...imageSearchTokens(topicText,3)]);
   return queries.slice(0,limit);
@@ -1413,25 +1473,33 @@ function imageCandidateScore(post,page,metadata) {
   const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
   const matched=core.filter(token=>candidateTokens.has(token));
   const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
+  const person=primaryNamedImageSubject(post);
+  if(person&&!imageMetadataNamesPerson(metaText,person)) return null;
   const headlineContext=String(post.headline||"")+" "+String(post.topic||"");
   const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(headlineContext);
   const eventSpecific=[
-    [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/i,["missile","rocket","drone","unmanned","uav"]],
-    [/пожар|возгоран|горел|лесн.*пожар/i,["fire","wildfire","firefighters","smoke"]],
+    [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/i,["missile","rocket","drone","uav","air defense"]],
+    [/пожар|возгоран|горел|лесн.*пожар/i,["fire","wildfire","firefighter","smoke"]],
     [/наводнен|затоплен|паводок/i,["flood","flooding"]],
-    [/землетряс|сейсмич/i,["earthquake","seismic"]],
+    [/землетряс|сейсмич/i,["earthquake","seismic","quake"]],
     [/дтп|авари|столкнов|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)/i,["accident","crash","collision","traffic"]],
-    [/протест|митинг|демонстрац|забастов/i,["protest","demonstration","rally"]]
+    [/протест|митинг|демонстрац|забастов/i,["protest","demonstration","rally"]],
+    [/взрыв|взорвал/i,["explosion","explosive","blast"]],
+    [/кибератак|хакер|взлом|уязвимост/i,["cyberattack","hacking","cybersecurity"]],
+    [/танкер|корабл|судно|судов|паром/i,["ship","tanker","vessel","ferry","boat"]]
   ];
+  const directEvidence=(title+" "+description).toLowerCase();
   for(const [pattern,tokens] of eventSpecific) {
-    if(pattern.test(headlineContext)&&!tokens.some(token=>candidateTokens.has(token))) return null;
+    if(pattern.test(headlineContext)&&!tokens.some(token=>directEvidence.includes(token))) return null;
   }
   if(matched.length<2) return null;
   if(headlineTokens.length>=2&&headlineMatched.length<1) return null;
   if(sensitive&&headlineMatched.length<1) return null;
   const coverage=matched.length/Math.min(core.length,8);
   if(coverage<0.22) return null;
-  const score=matched.length*3+headlineMatched.length*5+Math.round(coverage*14);
+  const personBonus=person?12:0;
+  const headlineCoverage=headlineMatched.length/Math.max(1,headlineTokens.length);
+  const score=matched.length*3+headlineMatched.length*5+Math.round(coverage*14)+Math.round(headlineCoverage*8)+personBonus;
   return {score,title,description};
 }
 async function findWikimediaNewsPhoto(post) {
@@ -1479,8 +1547,10 @@ async function findWikimediaNewsPhoto(post) {
       let score=scored.score;
       if(captureDate&&post.posted_at) {
         const ageDays=Math.abs(new Date(post.posted_at).getTime()-new Date(captureDate).getTime())/86400000;
-        if(ageDays<365) score+=5;
-        else if(ageDays>3650) score-=2;
+        const historicalStory=/истор|архив|годовщин|юбиле|вторая миров|первая миров|двадцатилет|тридцатилет/i.test(String(post.headline||"")+" "+String(post.summary||""));
+        if(ageDays<365) score+=3;
+        else if(ageDays>3650) score-=10;
+        if(ageDays>7300&&!historicalStory) score-=12;
       }
       candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score,title:scored.title});
     }
@@ -1655,9 +1725,9 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
         }
       } catch(error) {
         const message=String(error.message||error).slice(0,200);
-        if(/daily free allocation of [\d,]+ neurons/i.test(message)) {
+        if(/HTTP 429|daily free allocation of [\d,]+ neurons/i.test(message)) {
           try {await setRuntime(quotaKey,"1");} catch {}
-          log("cloudflare_news_image_quota_exhausted",{postId:Number(post.id),date:new Date().toISOString().slice(0,10)});
+          log("cloudflare_news_image_quota_exhausted",{postId:Number(post.id),date:new Date().toISOString().slice(0,10),reason:"provider_daily_limit_or_rate_limit"});
         } else {
           log("cloudflare_news_image_failed",{postId:Number(post.id),error:message});
         }
