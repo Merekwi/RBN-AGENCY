@@ -651,7 +651,7 @@ function formatNews(post,urgent=false) {
   const evidence=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   const link=htmlEscape(post.url||"");
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
+    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,220));
   const why=String(post.why_it_matters||"").trim();
   return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
     "\n\n<b>"+headline+"</b>"+
@@ -1102,7 +1102,7 @@ function formatDailyRoundup(posts,dateKey) {
   ];
   for(let i=0;i<posts.length;i++) {
     const post=posts[i];
-    const headline=htmlEscape(String(post.headline||"Новость").slice(0,150));
+    const headline=htmlEscape(String(post.headline||"Новость").slice(0,140));
     const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
     lines.push("");
     lines.push("<b>"+(i+1)+". "+headline+"</b>");
@@ -1132,7 +1132,7 @@ async function runDailyDigest() {
       "SELECT id,source,source_title,url,posted_at,headline,summary,why_it_matters,importance,corroborating_sources " +
       "FROM public.news_posts WHERE status='published' AND published_at IS NOT NULL AND posted_at >= $1 AND posted_at < $2 " +
       "AND headline IS NOT NULL AND COALESCE(importance,0)>=2 " +
-      "ORDER BY importance DESC NULLS LAST,corroborating_sources DESC,posted_at DESC LIMIT 10",
+      "ORDER BY importance DESC NULLS LAST,corroborating_sources DESC,posted_at DESC LIMIT 8",
       [dayStart.toISOString(),now.toISOString()]
     );
     if(!posts.length) {
