@@ -320,6 +320,60 @@ function parseArticlePage(html,articleUrl) {
   }
   return {body:body.slice(0,6500),image,video};
 }
+
+async function enrichTelegraphArticle(post) {
+  const articleUrl=safeTelegraphPageUrl(post.telegraph_url);
+  if(!articleUrl||post.media_url) return post;
+  try {
+    const pageUrl=new URL(articleUrl),path=pageUrl.pathname.replace(/^\//,"");
+    if(!path) return post;
+    const apiHosts=pageUrl.hostname==="graph.org"?["https://api.graph.org","https://api.telegra.ph"]:["https://api.telegra.ph","https://api.graph.org"];
+    let page=null,lastError=null;
+    for(const apiHost of apiHosts) {
+      try {
+        const endpoint=apiHost+"/getPage/"+encodeURIComponent(decodeURIComponent(path))+"?return_content=true";
+        const response=await fetch(endpoint,{
+          headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.6; Telegraph media preview)","accept":"application/json"},
+          signal:AbortSignal.timeout(9000)
+        });
+        if(!response.ok) throw new Error("Telegraph API HTTP "+response.status);
+        const data=await response.json();
+        if(!data?.ok||!data?.result) throw new Error("Telegraph API returned "+String(data?.error||"no page data"));
+        page=data.result;
+        break;
+      } catch(error) { lastError=error; }
+    }
+    if(!page) throw lastError||new Error("Telegraph API did not return a page");
+    const candidates=[];
+    if(page.image_url) candidates.push(page.image_url);
+    function walk(nodes,depth=0) {
+      if(depth>12||!Array.isArray(nodes)) return;
+      for(const node of nodes.slice(0,250)) {
+        if(typeof node==="string"||!node||typeof node!=="object") continue;
+        const tag=String(node.tag||"").toLowerCase(),attrs=node.attrs||{};
+        if(tag==="img"&&(attrs.src||attrs.href)) candidates.push(attrs.src||attrs.href);
+        if(tag==="video"&&(attrs.poster||attrs.src)) candidates.push(attrs.poster||attrs.src);
+        if(Array.isArray(node.children)) walk(node.children,depth+1);
+      }
+    }
+    walk(page.content||[]);
+    let media=null;
+    for(const candidate of candidates) {
+      media=safeArticleImageUrl(candidate,articleUrl);
+      if(media) break;
+    }
+    if(media) {
+      log("telegraph_article_image_found",{postId:Number(post.id),articleHost:pageUrl.hostname,title:String(page.title||"").slice(0,120),candidateCount:candidates.length});
+      return {...post,media_url:media};
+    }
+    log("telegraph_article_image_not_found",{postId:Number(post.id),articleHost:pageUrl.hostname,title:String(page.title||"").slice(0,120),candidateCount:candidates.length});
+    return post;
+  } catch(error) {
+    log("telegraph_article_fetch_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
+    return post;
+  }
+}
+
 async function enrichRiaArticle(post) {
   if(String(post.source||"")!=="rian_ru"||!post.url)return post;
   const currentText=String(post.text||"").trim(),needsBody=currentText.length<650,needsImage=!post.media_url,needsVideo=!post.video_url;
@@ -419,7 +473,14 @@ async function fetchSource(username, afterId = 0) {
     if (before && oldest >= Number(before)) break;
     before = oldest;
   }
-  return [...gathered.values()].sort((a,b)=>a.message_id-b.message_id);
+  const result=[...gathered.values()].sort((a,b)=>a.message_id-b.message_id);
+  const telegraphPosts=result.filter(post=>Number(post.message_id)>Number(afterId||0)&&post.telegraph_url&&!post.media_url).slice(-8);
+  if(telegraphPosts.length) {
+    const enriched=await Promise.all(telegraphPosts.map(post=>enrichTelegraphArticle(post)));
+    const byId=new Map(enriched.map(post=>[post.message_id,post]));
+    for(let i=0;i<result.length;i++) if(byId.has(result[i].message_id)) result[i]=byId.get(result[i].message_id);
+  }
+  return result;
 }
 async function collectSources(config) {
   const sources=Array.isArray(config.sources)?config.sources:[];
