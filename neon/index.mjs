@@ -930,31 +930,47 @@ function detectPhotoMime(bytes,header="") {
   if(declared==="image/jpeg"||declared==="image/png") return declared;
   return null;
 }
+
+function isSafePublicHttpsImageUrl(candidate) {
+  try {
+    const url=new URL(String(candidate||""));
+    if(url.protocol!=="https:"||url.username||url.password) return false;
+    const host=url.hostname.toLowerCase().replace(/^\[|\]$/g,"");
+    if(!host||host.includes(":")||host==="localhost"||host.endsWith(".localhost")||host.endsWith(".local")||host.endsWith(".internal")) return false;
+    if(/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+      const parts=host.split(".").map(Number);
+      if(parts.some(n=>n<0||n>255)) return false;
+      const [a,b]=parts;
+      if(a===0||a===10||a===127||a>=224||
+         (a===169&&b===254)||(a===172&&b>=16&&b<=31)||
+         (a===192&&b===168)||(a===100&&b>=64&&b<=127)||
+         (a===192&&b===0)||(a===198&&(b===18||b===19))||
+         (a===203&&b===0)) return false;
+      return true;
+    }
+    return host.includes(".");
+  } catch { return false; }
+}
+
 async function sendTelegramPhoto(botToken,chatId,photo,caption) {
   let parsed;
   try{parsed=new URL(String(photo||""));}catch{throw new Error("Invalid photo URL");}
-  if(parsed.protocol!=="https:"||parsed.username||parsed.password) throw new Error("Photo URL must be HTTPS");
-  const host=parsed.hostname.toLowerCase();
-  const allowed=host==="upload.wikimedia.org"||host==="telesco.pe"||host.endsWith(".telesco.pe")||host==="ria.ru"||host.endsWith(".ria.ru");
-  if(!allowed) throw new Error("Photo host is not in the RBN image allowlist");
+  if(!isSafePublicHttpsImageUrl(parsed.toString())) throw new Error("Photo URL must be a public HTTPS image URL");
   const response=await fetch(parsed.toString(),{
-    headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.4; source image fetch)","accept":"image/jpeg,image/png,image/*;q=0.9,*/*;q=0.5"},
+    headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.6; source image fetch)","accept":"image/jpeg,image/png,image/*;q=0.9,*/*;q=0.5"},
     redirect:"follow",
-    signal:AbortSignal.timeout(25000),
+    signal:AbortSignal.timeout(25000)
   });
   if(!response.ok) throw new Error("Source image download HTTP "+response.status);
   const finalUrl=new URL(response.url||parsed.toString());
-  const finalHost=finalUrl.hostname.toLowerCase();
-  if(finalUrl.protocol!=="https:"||!(finalHost==="upload.wikimedia.org"||finalHost==="telesco.pe"||finalHost.endsWith(".telesco.pe")||finalHost==="ria.ru"||finalHost.endsWith(".ria.ru"))) {
-    throw new Error("Photo redirected to an unapproved host");
-  }
+  if(!isSafePublicHttpsImageUrl(finalUrl.toString())) throw new Error("Photo redirected to an unsafe or non-public host");
   const declared=String(response.headers.get("content-type")||"").toLowerCase();
   const bytes=new Uint8Array(await response.arrayBuffer());
   if(bytes.byteLength>10*1024*1024) throw new Error("Source photo is larger than Telegram's 10 MB photo limit");
   const mime=detectPhotoMime(bytes,declared);
   if(!mime) throw new Error("Source URL did not return a valid JPEG or PNG image (content-type: "+declared.slice(0,60)+")");
   const filename=mime==="image/png"?"rbn-source-photo.png":"rbn-source-photo.jpg";
-  log("source_image_downloaded",{host:finalHost,bytes:bytes.byteLength,mime});
+  log("source_image_downloaded",{host:finalUrl.hostname,bytes:bytes.byteLength,mime});
   return sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mime,filename);
 }
 
