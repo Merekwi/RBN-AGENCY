@@ -14,8 +14,8 @@ const DEFAULT_MODEL = "openrouter/free";
 const MAX_AI_BATCH = 12;
 const KYRUNE_AI_BATCH = 6;
 const OPENROUTER_DAILY_LIMIT = 45;
-// 100 calls x 6 source messages ~= 600 news items/day through the six-key ERO pool.
-const KYRUNE_POOL_DAILY_LIMIT = 100;
+// Adaptive ceiling for the six-key shared ERO pool; provider-side exhaustion still stops requests.
+const KYRUNE_POOL_DAILY_LIMIT = 600;
 const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT;
 const KYRUNE_PUBLIC_CHAT_URL = "https://br-divine-mud-bg4yk8bu-eroapi.compute.c-9.eu-central-1.aws.neon.tech/api/ero/public-chat";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
@@ -601,55 +601,95 @@ async function kyrunePoolChat(messages,model="kyrune-mini-1.0-free") {
 }
 
 function parseAiJson(value) {
-  const source=String(value||"");
-  try { return JSON.parse(source); }
-  catch(firstError) {
-    const slash=String.fromCharCode(92),validEscapes='"'+slash+'/bfnrtu';
-    let repaired="",inString=false,escaped=false;
-    for(const ch of source) {
-      if(!inString) { if(ch==='"') inString=true; repaired+=ch; continue; }
-      if(escaped) {
-        if(!validEscapes.includes(ch)) repaired+=slash;
-        repaired+=ch; escaped=false; continue;
-      }
-      if(ch===slash) { repaired+=ch; escaped=true; continue; }
-      if(ch==='"') inString=false;
-      repaired+=ch;
+  const source=String(value||"").replace(/^\uFEFF/,"").trim();
+  try { return JSON.parse(source); } catch {}
+  let repaired="",inString=false,escaped=false;
+  const slash=String.fromCharCode(92),validEscapes='"'+slash+'/bfnrtu';
+  for(const ch of source) {
+    if(!inString) { if(ch==='"') inString=true; repaired+=ch; continue; }
+    if(escaped) {
+      if(!validEscapes.includes(ch)) repaired+=slash;
+      repaired+=ch; escaped=false; continue;
     }
-    if(repaired===source) throw firstError;
-    return JSON.parse(repaired);
+    if(ch===slash) { repaired+=ch; escaped=true; continue; }
+    if(ch==='"') { inString=false; repaired+=ch; continue; }
+    if(ch==="\n") { repaired+=slash+"n"; continue; }
+    if(ch==="\r") { repaired+=slash+"r"; continue; }
+    if(ch==="\t") { repaired+=slash+"t"; continue; }
+    if(ch.charCodeAt(0)<32) continue;
+    repaired+=ch;
   }
+  for(const candidate of [repaired,repaired.replace(/,\s*([}\]])/g,"$1")]) {
+    try { return JSON.parse(candidate); } catch {}
+  }
+  throw new Error("Kyrune returned malformed JSON");
 }
 function extractJson(content) {
-  const fence=String.fromCharCode(96).repeat(3);
-  const text=String(content||"").replace(new RegExp("^"+fence+"(?:json)?","i"),"").replace(new RegExp(fence+"$"),"").trim();
-  const objectStart=text.indexOf("{"),objectEnd=text.lastIndexOf("}");
-  if(objectStart>=0&&objectEnd>objectStart) {
-    const parsed=parseAiJson(text.slice(objectStart,objectEnd+1));
-    if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed)) return parsed;
+  const source=String(content||"").replace(/^\uFEFF/,"").trim();
+  try {
+    const direct=parseAiJson(source);
+    if(direct&&typeof direct==="object") return direct;
+  } catch {}
+  for(let start=0;start<source.length;start++) {
+    if(source[start]!=="{"&&source[start]!=="[") continue;
+    const stack=[];
+    let inString=false,escaped=false;
+    for(let i=start;i<source.length;i++) {
+      const ch=source[i];
+      if(inString) {
+        if(escaped) { escaped=false; continue; }
+        if(ch==="\\") { escaped=true; continue; }
+        if(ch==='"') inString=false;
+        continue;
+      }
+      if(ch==='"') { inString=true; continue; }
+      if(ch==="{"||ch==="[") { stack.push(ch); continue; }
+      if(ch==="}"||ch==="]") {
+        const open=stack.pop();
+        if((open==="{"&&ch!=="}")||(open==="["&&ch!=="]")) break;
+        if(!stack.length) {
+          try {
+            const parsed=parseAiJson(source.slice(start,i+1));
+            if(parsed&&typeof parsed==="object") return parsed;
+          } catch {}
+          break;
+        }
+      }
+    }
   }
-  const arrayStart=text.indexOf("["),arrayEnd=text.lastIndexOf("]");
-  if(arrayStart>=0&&arrayEnd>arrayStart) {
-    const parsed=parseAiJson(text.slice(arrayStart,arrayEnd+1));
-    if(Array.isArray(parsed)) return {items:parsed};
-  }
-  throw new Error("AI response did not contain a valid JSON object or items array");
+  throw new Error("AI response did not contain a valid JSON object or array");
 }
 function normalizeAiResult(content,posts) {
   const parsed=extractJson(content);
-  let items=Array.isArray(parsed?.items)?parsed.items:null;
-  if(!items) {
-    for(const key of ["results","articles","news","data","output"]) {
-      const value=parsed?.[key];
-      if(Array.isArray(value)){items=value;break;}
-      if(Array.isArray(value?.items)){items=value.items;break;}
+  let items=Array.isArray(parsed)?parsed:null;
+  if(!items&&parsed&&typeof parsed==="object") {
+    const containers=["items","news_items","newsItems","news_feed","newsFeed","articles","results","news","stories","posts","data","output"];
+    for(const key of containers) {
+      const value=parsed[key];
+      if(Array.isArray(value)) { items=value; break; }
+      if(value&&typeof value==="object"&&Array.isArray(value.items)) { items=value.items; break; }
+      if(value&&typeof value==="object"&&Array.isArray(value.news_items)) { items=value.news_items; break; }
     }
+    if(!items&&(parsed.headline||parsed.title||parsed.summary||parsed.description||parsed.is_news!==undefined)) items=[parsed];
   }
-  if(!items) throw new Error("AI response has no items array; keys: "+Object.keys(parsed||{}).slice(0,10).join(", "));
-  const returnedIds=new Set(items.map(item=>Number(item?.id)).filter(Number.isFinite));
-  const missingIds=posts.filter(post=>!returnedIds.has(Number(post.id))).map(post=>Number(post.id));
-  if(missingIds.length) throw new Error("AI response is missing item ids: "+missingIds.join(", "));
-  return {...parsed,items};
+  if(!items) throw new Error("AI response has no recognized article array; keys: "+Object.keys(parsed||{}).slice(0,12).join(", "));
+  if(items.length!==posts.length) {
+    const returnedIds=new Set(items.map(item=>Number(item?.id??item?.post_id??item?.news_id)).filter(Number.isFinite));
+    const missingIds=posts.filter(post=>!returnedIds.has(Number(post.id))).map(post=>Number(post.id));
+    throw new Error("AI response item count mismatch: expected "+posts.length+", got "+items.length+"; missing ids: "+missingIds.join(", "));
+  }
+  const normalized=items.map((item,index)=>{
+    const value=item&&typeof item==="object"?{...item}:{};
+    const numericId=Number(value.id??value.post_id??value.news_id);
+    value.id=Number.isFinite(numericId)&&posts.some(post=>Number(post.id)===numericId)
+      ? numericId : Number(posts[index].id);
+    return value;
+  });
+  const ids=normalized.map(item=>Number(item.id));
+  if(new Set(ids).size!==posts.length||posts.some(post=>!ids.includes(Number(post.id)))) {
+    throw new Error("AI response ids could not be mapped one-to-one to input articles");
+  }
+  return {...(Array.isArray(parsed)?{}:parsed),items:normalized};
 }
 async function getQuota(provider="openrouter") {
   const prefix=provider==="kyrune"?"kyrune_pool_daily_":"openrouter_daily_";
@@ -918,9 +958,10 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     result=normalizeAiResult(content,safePosts);
   } catch(parseError) {
     if(provider!=="kyrune") throw parseError;
-    if(quota.used+1>=providerLimit) throw parseError;
+    const retryQuota=await getQuota(provider);
+    if(retryQuota.used>=providerLimit) throw parseError;
     log("kyrune_invalid_output_retry",{error:String(parseError.message||parseError).slice(0,180),responsePreview:String(content||"").slice(0,180)});
-    await setQuota(quota.key,quota.used+2);
+    await setQuota(retryQuota.key,retryQuota.used+1);
     const retryMessages=[
       ...messages,
       {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь его. Верни только один валидный JSON-объект с единственным верхнеуровневым ключом items и массивом объектов. Для каждого входного id верни ровно один объект со всеми полями схемы: id, is_news, importance, urgency, topic, regions, headline, summary, why_it_matters, certainty, claims, uncertainties, corroborating_sources, duplicate_of, should_publish. Не пропускай id. Только JSON, без Markdown, пояснений и текста до или после него."}
@@ -986,6 +1027,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     analyzed++;
   }
   const usedNow=Number((await getQuota(provider)).used);
+  if(provider==="kyrune") await setRuntime("kyrune_last_good_model",model);
   log("ai_batch_processed",{analyzed,quota:usedNow,provider,model});
   return {analyzed,quota:usedNow,provider,model};
 }
@@ -1756,36 +1798,49 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   await sendTelegram(botToken,targetChannel,formatNews(post,urgent));
   return true;
 }
+async function claimPublicationSlot() {
+  const rows=await query(`
+    INSERT INTO public.news_runtime_state(key,value,updated_at)
+    VALUES('publication_global_slot','1',now())
+    ON CONFLICT(key) DO UPDATE SET value='1',updated_at=now()
+    WHERE public.news_runtime_state.updated_at<=now()-interval '50 seconds'
+    RETURNING updated_at
+  `);
+  return rows.length>0;
+}
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
   await pruneRecentDuplicates();
+  const exists=await query("SELECT id FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 1");
+  if(!exists.length) return 0;
+  if(!await claimPublicationSlot()) {
+    log("publication_slot_busy",{kind:"urgent"});
+    return 0;
+  }
   const pending=await query(`
     WITH candidate AS (
       SELECT id FROM public.news_posts
       WHERE status='urgent_pending'
       ORDER BY importance DESC,posted_at ASC
-      FOR UPDATE SKIP LOCKED
-      LIMIT 5
+      FOR UPDATE SKIP LOCKED LIMIT 1
     )
     UPDATE public.news_posts p SET status='publishing'
-    FROM candidate c
-    WHERE p.id=c.id AND p.status='urgent_pending'
+    FROM candidate c WHERE p.id=c.id AND p.status='urgent_pending'
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
       p.corroborating_sources,p.importance,p.regions
   `);
-  let sent=0;
-  for (const post of pending) {
-    try {
-      await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
-      await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
-      sent++;
-    } catch(error) {
-      await query("UPDATE public.news_posts SET status='urgent_pending' WHERE id=$1 AND status='publishing'",[post.id]);
-      log("urgent_article_requeued",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
-      throw error;
-    }
+  if(!pending.length) return 0;
+  const post=pending[0];
+  try {
+    await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
+    await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
+    log("urgent_article_published",{postId:Number(post.id),headline:post.headline});
+    return 1;
+  } catch(error) {
+    await query("UPDATE public.news_posts SET status='urgent_pending' WHERE id=$1 AND status='publishing'",[post.id]);
+    log("urgent_article_requeued",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
+    throw error;
   }
-  return sent;
 }
 async function getRuntime(key) {
   const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
@@ -1971,9 +2026,7 @@ async function scheduleQueuedPosts() {
   await pruneRecentDuplicates();
   const rows=await query(`
     WITH pending AS (
-      SELECT id,importance,posted_at,status,scheduled_at,topic
-      FROM public.news_posts
-      WHERE status IN ('queued','scheduled')
+      SELECT id,importance,posted_at,topic FROM public.news_posts WHERE status='queued'
     ), grouped AS (
       SELECT id,importance,posted_at,
         CASE
@@ -1999,72 +2052,62 @@ async function scheduleQueuedPosts() {
     ), ranked AS (
       SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
       FROM category_ranked
-    ), params AS (
-      SELECT COUNT(*)::int AS queue_depth,
-        CASE WHEN COUNT(*)>=9 THEN 15 WHEN COUNT(*)>=4 THEN 30 ELSE 60 END AS gap_seconds
-      FROM pending
     ), base AS (
       SELECT GREATEST(
         now()+interval '10 seconds',
-        COALESCE(MIN(scheduled_at) FILTER (WHERE status='scheduled'),now()+interval '10 seconds')
+        COALESCE(MAX(scheduled_at) FILTER (WHERE status='scheduled')+interval '60 seconds',now()+interval '10 seconds')
       ) AS first_at
-      FROM pending
+      FROM public.news_posts WHERE status='scheduled'
     )
     UPDATE public.news_posts p
     SET status='scheduled',
-        scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*params.gap_seconds)::double precision)
-    FROM ranked,params,base
-    WHERE p.id=ranked.id
+        scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*60)::double precision)
+    FROM ranked,base
+    WHERE p.id=ranked.id AND p.status='queued'
     RETURNING p.id,p.scheduled_at
   `);
-  if(rows.length) {
-    const queueDepth=rows.length;
-    const gapSeconds=queueDepth>=9?15:queueDepth>=4?30:60;
-    log("publication_slots_assigned",{count:rows.length,gapSeconds,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
-  }
+  if(rows.length) log("publication_slots_assigned",{count:rows.length,gapSeconds:60,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
   return rows.length;
 }
-
 async function runPublicationTick() {
-  await pruneRecentDuplicates();
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
+  const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel,credentials);
+  if(urgentPublished) return {published:0,urgentPublished,waiting:"urgent_priority"};
+  const scheduledAssigned=await scheduleQueuedPosts();
   const dueRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='scheduled' AND scheduled_at<=now()");
   const dueCount=Number(dueRows[0]?.count||0);
-  const batchLimit=dueCount>=9?3:dueCount>=3?2:1;
+  if(!dueCount) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  if(!await claimPublicationSlot()) {
+    log("publication_slot_busy",{kind:"regular",dueCount});
+    return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,rateLimited:true,dueCount};
+  }
   const claimed=await query(`
     WITH candidate AS (
       SELECT id FROM public.news_posts
       WHERE status='scheduled' AND scheduled_at<=now()
       ORDER BY scheduled_at ASC,importance DESC NULLS LAST,id ASC
-      FOR UPDATE SKIP LOCKED LIMIT $1
+      FOR UPDATE SKIP LOCKED LIMIT 1
     )
     UPDATE public.news_posts p SET status='publishing'
-    FROM candidate c WHERE p.id=c.id
-    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
-  `,[batchLimit]);
-  if(!claimed.length) return {published:0,waiting:true,dueCount};
-  let sent=0;
-  const interPostDelayMs=dueCount>=9?5000:8000;
-  for(let index=0;index<claimed.length;index++) {
-    const post=claimed[index];
-    if(index>0) await new Promise(resolve=>setTimeout(resolve,interPostDelayMs));
-    try {
-      await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
-      await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
-      sent++;
-      log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline,batchPosition:index+1,batchSize:claimed.length});
-    } catch(error) {
-      for(const retryPost of claimed.slice(index)) {
-        await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+interval '1 minute' WHERE id=$1 AND status='publishing'",[retryPost.id]);
-      }
-      log("scheduled_article_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200),requeued:claimed.length-index});
-      break;
-    }
+    FROM candidate c WHERE p.id=c.id AND p.status='scheduled'
+    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,
+      p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
+      p.corroborating_sources,p.importance,p.regions
+  `);
+  if(!claimed.length) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  const post=claimed[0];
+  try {
+    await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
+    await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
+    log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline,batchPosition:1,batchSize:1,dueCount});
+    return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,claimed:1};
+  } catch(error) {
+    await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+interval '1 minute' WHERE id=$1 AND status='publishing'",[post.id]);
+    log("scheduled_article_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200),requeued:1});
+    throw error;
   }
-  return {published:sent,waiting:sent===0,dueCount,batchLimit,claimed:claimed.length};
 }
-
 async function acquireLock() {
   const rows=await query("UPDATE public.news_worker_lock SET locked_until=now()+interval '3 minutes' WHERE id=true AND locked_until<now() RETURNING id");
   return rows.length>0;
@@ -2097,7 +2140,7 @@ async function runTick() {
   } finally { await releaseLock(); }
 }
 async function acquireAiLock() {
-  const rows=await query("UPDATE public.news_ai_worker_lock SET locked_until=now()+interval '4 minutes' WHERE id=true AND locked_until<now() RETURNING id");
+  const rows=await query("UPDATE public.news_ai_worker_lock SET locked_until=now()+interval '8 minutes' WHERE id=true AND locked_until<now() RETURNING id");
   return rows.length>0;
 }
 async function releaseAiLock() {
@@ -2105,124 +2148,175 @@ async function releaseAiLock() {
 }
 async function runCollectionTick() {
   const lockAcquired=await acquireLock();
-  if (!lockAcquired) {
+  if(!lockAcquired) {
     log("collector_lock_skipped");
     return {skipped:"collector_locked"};
   }
   try {
     const row=await getConfig(),config=row.public_config||{};
-    const sources=Array.isArray(config.sources)?config.sources:[];
-    if (!sources.length) return {ok:true,checked:0,reason:"no_sources"};
+    const sources=Array.isArray(config.sources)?config.sources.map(v=>String(v).replace(/^@/,"").trim()).filter(Boolean):[];
+    if(!sources.length) return {ok:true,checked:0,reason:"no_sources"};
+    const pressureRows=await query("SELECT count(*)::int AS fresh FROM public.news_posts WHERE status='new'");
+    const freshBacklog=Number(pressureRows[0]?.fresh||0);
+    const sourceBudget=freshBacklog>=18?5:freshBacklog>=6?4:3;
     const cursorRaw=await getRuntime("source_collection_cursor");
-    const cursor=((Number(cursorRaw)||0)%sources.length+sources.length)%sources.length;
-    const source=String(sources[cursor]).replace(/^@/,"").trim();
-    const collection=await collectSources({...config,sources:[source]});
-    const nextCursor=(cursor+1)%sources.length;
-    await setRuntime("source_collection_cursor",String(nextCursor));
-    const result={ok:true,source,collection,nextSource:sources[nextCursor]};
-    log("collector_tick_complete",result);
+    let cursor=((Number(cursorRaw)||0)%sources.length+sources.length)%sources.length;
+    const scanned=[],failures=[];
+    let inserted=0,checked=0,pages=0;
+    const startedAt=Date.now();
+    for(let offset=0;offset<Math.min(sourceBudget,sources.length);offset++) {
+      const source=sources[cursor];
+      try {
+        const result=await collectSources({...config,sources:[source]});
+        scanned.push(source);
+        checked+=Number(result?.checked||0);
+        inserted+=Number(result?.inserted||0);
+        pages+=Number(result?.pages||0);
+        if(Array.isArray(result?.failed)) failures.push(...result.failed.map(item=>({source,...item})));
+        log("collector_source_scanned",{source,inserted:Number(result?.inserted||0),checked:Number(result?.checked||0),pages:Number(result?.pages||0)});
+      } catch(error) {
+        const message=String(error.message||error).slice(0,180);
+        failures.push({source,error:message});
+        log("collector_source_failed",{source,error:message});
+      }
+      cursor=(cursor+1)%sources.length;
+      await setRuntime("source_collection_cursor",String(cursor));
+      if(Date.now()-startedAt>50_000) {
+        log("collector_time_budget_reached",{elapsedMs:Date.now()-startedAt,scanned:scanned.length,sourceBudget});
+        break;
+      }
+    }
+    const result={ok:true,scanned,sourceBudget,inserted,checked,pages,failed:failures,nextSource:sources[cursor],elapsedMs:Date.now()-startedAt};
+    log("collector_adaptive_sweep_complete",result);
     return result;
-  } finally {
-    await releaseLock();
-  }
+  } finally { await releaseLock(); }
+}
+function adaptiveAiPassBudget(backlog,oldestAgeSeconds) {
+  const depth=Math.max(0,Number(backlog)||0),age=Math.max(0,Number(oldestAgeSeconds)||0);
+  const pressure=depth+Math.min(24,Math.floor(age/60)*2);
+  if(pressure>=36) return 4;
+  if(pressure>=18) return 3;
+  if(depth>=7||age>=5*60) return 2;
+  return 1;
+}
+function isKyruneDailyQuotaError(message) {
+  return /pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached|daily free allocation|all.{0,20}keys.{0,20}exhausted/i.test(String(message||""));
+}
+function isKyruneTransientError(message) {
+  return /HTTP 429|rate.?limit|too many requests|timed? ?out|aborted|fetch failed|ECONN|HTTP 5\d\d|network error/i.test(String(message||""));
 }
 async function runAiBacklogTick() {
-  const before=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
+  const before=await query("SELECT count(*)::int AS count,EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
   const remainingBefore=Number(before[0]?.count||0);
-  if (!remainingBefore) { log("ai_worker_queue_empty"); return {ok:true,complete:true,remaining:0}; }
-  const openQuota=await getQuota("openrouter"),kyruneQuota=await getQuota("kyrune");
-  const totalQuota=openQuota.used+kyruneQuota.used;
-  if (totalQuota>=DAILY_AI_LIMIT) {
-    log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:openQuota.used,kyrune:kyruneQuota.used,remaining:remainingBefore});
-    return {ok:true,waitingForDailyReset:true,remaining:remainingBefore,quota:totalQuota,limit:DAILY_AI_LIMIT};
-  }
-  const now=Date.now(),dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
-  const allowedByNow=Math.min(DAILY_AI_LIMIT,Math.floor((now-dayStart)/86400000*DAILY_AI_LIMIT)+1);
-  if (totalQuota>=allowedByNow) {
-    const nextEligibleAt=new Date(dayStart+(totalQuota/DAILY_AI_LIMIT)*86400000).toISOString();
-    log("ai_combined_quota_pacing_wait",{used:totalQuota,allowedByNow,remaining:remainingBefore,nextEligibleAt});
-    return {ok:true,pacing:true,remaining:remainingBefore,quota:totalQuota,nextEligibleAt};
+  const oldestBefore=Number(before[0]?.oldest_age_seconds||0);
+  if(!remainingBefore) {
+    log("ai_worker_queue_empty",{scheduledMaintenance:true});
+    return {ok:true,complete:true,remaining:0};
   }
   const lockAcquired=await acquireAiLock();
-  if (!lockAcquired) { log("ai_worker_lock_skipped",{remaining:remainingBefore}); return {skipped:"ai_worker_locked",remaining:remainingBefore}; }
+  if(!lockAcquired) {
+    log("ai_worker_lock_skipped",{remaining:remainingBefore});
+    return {skipped:"ai_worker_locked",remaining:remainingBefore};
+  }
   try {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
-    const pauseRaw=await getRuntime("kyrune_pool_paused_until"),pauseTime=pauseRaw?Date.parse(pauseRaw):0;
-    const kyruneReady=kyruneQuota.used<KYRUNE_POOL_DAILY_LIMIT&&(!Number.isFinite(pauseTime)||pauseTime<=Date.now());
-    const openRouterReady=Boolean(credentials.openRouterKey)&&openQuota.used<OPENROUTER_DAILY_LIMIT;
-    if(!kyruneReady&&!openRouterReady) {
-      log("ai_no_free_provider_available",{kyruneUsed:kyruneQuota.used,openrouterUsed:openQuota.used,remaining:remainingBefore,pauseUntil:pauseRaw||null});
-      return {ok:true,waitingForProvider:true,remaining:remainingBefore,kyruneQuota:kyruneQuota.used,openRouterQuota:openQuota.used};
+    const initialOpenQuota=await getQuota("openrouter"),initialKyruneQuota=await getQuota("kyrune");
+    const totalQuota=initialOpenQuota.used+initialKyruneQuota.used;
+    if(totalQuota>=DAILY_AI_LIMIT) {
+      log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:initialOpenQuota.used,kyrune:initialKyruneQuota.used,remaining:remainingBefore});
+      return {ok:true,waitingForDailyReset:true,remaining:remainingBefore,quota:totalQuota,limit:DAILY_AI_LIMIT};
     }
-    let provider=kyruneReady?"kyrune":"openrouter",ai;
-    if(provider==="kyrune") {
-      try {
-        ai=await analyzeBatch(null,config,"kyrune");
-        await setRuntime("kyrune_pool_paused_until","");
-      } catch(kyruneError) {
-        const message=String(kyruneError.message||kyruneError).slice(0,280);
-        const quotaExhausted=/pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached/i.test(message);
-        const pauseUntil=quotaExhausted
-          ? new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth(),new Date().getUTCDate()+1,0,5,0)).toISOString()
-          : new Date(Date.now()+10*60*1000).toISOString();
-        await setRuntime("kyrune_pool_paused_until",pauseUntil);
-        log("kyrune_pool_request_failed",{error:message,pauseUntil});
-        // Kyrune Mini may be exhausted or return malformed content. Try the shared GLM pool before falling back to the daily-capped OpenRouter quota.
-        for (const alternateModel of ["glm-5.3-flash","glm-5.3"]) {
-          const latestPoolQuota=await getQuota("kyrune");
-          if(latestPoolQuota.used>=KYRUNE_POOL_DAILY_LIMIT) break;
+    const now=Date.now(),dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
+    const allowedByNow=Math.min(DAILY_AI_LIMIT,Math.floor((now-dayStart)/86400000*DAILY_AI_LIMIT)+1);
+    const backlogOverride=remainingBefore>=7||oldestBefore>=5*60;
+    if(totalQuota>=allowedByNow&&!backlogOverride) {
+      const nextEligibleAt=new Date(dayStart+(totalQuota/DAILY_AI_LIMIT)*86400000).toISOString();
+      log("ai_combined_quota_pacing_wait",{used:totalQuota,allowedByNow,remaining:remainingBefore,nextEligibleAt});
+      return {ok:true,pacing:true,remaining:remainingBefore,quota:totalQuota,nextEligibleAt};
+    }
+    const maxPasses=adaptiveAiPassBudget(remainingBefore,oldestBefore);
+    let preferredModel=String(await getRuntime("kyrune_last_good_model")||"kyrune-mini-1.0-free");
+    const modelOrder=[preferredModel,"glm-5.3-flash","glm-5.3","kyrune-mini-1.0-free"].filter((value,index,all)=>value&&all.indexOf(value)===index);
+    const pauseRaw=await getRuntime("kyrune_pool_paused_until");
+    let pauseUntil=pauseRaw?Date.parse(pauseRaw):0;
+    let kyruneBlocked=Number.isFinite(pauseUntil)&&pauseUntil>Date.now();
+    let passes=0,totalAnalyzed=0,providerUsed="none";
+    const batches=[];
+    let lastFailure="";
+    for(let pass=0;pass<maxPasses;pass++) {
+      const countRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
+      const remaining=Number(countRows[0]?.count||0);
+      if(!remaining) break;
+      let batchResult=null,batchProvider="";
+      const currentKyrune=await getQuota("kyrune");
+      if(!kyruneBlocked&&currentKyrune.used<KYRUNE_POOL_DAILY_LIMIT) {
+        for(const model of modelOrder) {
+          const latest=await getQuota("kyrune");
+          if(latest.used>=KYRUNE_POOL_DAILY_LIMIT) break;
           try {
-            ai=await analyzeBatch(null,config,"kyrune",alternateModel);
-            provider="kyrune:"+alternateModel;
-            await setRuntime("kyrune_pool_paused_until","");
-            log("kyrune_alternate_model_recovered",{model:alternateModel,analyzed:ai.analyzed||0});
-            break;
-          } catch(alternateError) {
-            log("kyrune_alternate_model_failed",{model:alternateModel,error:String(alternateError.message||alternateError).slice(0,220)});
+            const result=await analyzeBatch(null,config,"kyrune",model);
+            if(result?.analyzed>0) {
+              batchResult=result;batchProvider="kyrune";preferredModel=model;
+              await setRuntime("kyrune_pool_paused_until","");
+              break;
+            }
+            if(result?.reason==="daily_limit") break;
+            if(result?.analyzed===0) {batchResult=result;batchProvider="kyrune";break;}
+          } catch(error) {
+            lastFailure=String(error.message||error).slice(0,260);
+            if(isKyruneDailyQuotaError(lastFailure)) {
+              kyruneBlocked=true;
+              pauseUntil=new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth(),new Date().getUTCDate()+1,0,5,0)).getTime();
+              await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
+              log("kyrune_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:new Date(pauseUntil).toISOString()});
+              break;
+            }
+            if(isKyruneTransientError(lastFailure)) {
+              kyruneBlocked=true;
+              pauseUntil=Date.now()+90_000;
+              await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
+              log("kyrune_pool_short_cooldown",{model,error:lastFailure,pauseUntil:new Date(pauseUntil).toISOString()});
+              break;
+            }
+            log("kyrune_model_output_rejected",{model,error:lastFailure,tryingNextModel:true});
           }
         }
-        if(!ai) {
-          const latestOpenQuota=await getQuota("openrouter");
-          if(credentials.openRouterKey&&latestOpenQuota.used<OPENROUTER_DAILY_LIMIT) {
-            provider="openrouter";
-            ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
-          } else throw kyruneError;
-        }
       }
-    } else ai=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
-    let aiCatchUp=null;
-    const afterFirstBatch=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
-    const remainingAfterFirst=Number(afterFirstBatch[0]?.count||0);
-    const ageRows=await query("SELECT EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
-    const oldestAgeSeconds=Number(ageRows[0]?.oldest_age_seconds||0);
-    const firstProviderBatchSize=String(provider).startsWith("kyrune")?KYRUNE_AI_BATCH:MAX_AI_BATCH;
-    const catchUpNeeded=remainingAfterFirst>0&&(remainingBefore>firstProviderBatchSize||oldestAgeSeconds>=8*60);
-    if(catchUpNeeded&&Number(ai?.analyzed||0)>0) {
-      const latestOpenQuota=await getQuota("openrouter"),latestKyruneQuota=await getQuota("kyrune");
-      const latestCombinedUsed=latestOpenQuota.used+latestKyruneQuota.used;
-      const catchUpNow=Date.now(),catchUpDayStart=Date.UTC(new Date(catchUpNow).getUTCFullYear(),new Date(catchUpNow).getUTCMonth(),new Date(catchUpNow).getUTCDate());
-      const catchUpAllowed=Math.min(DAILY_AI_LIMIT,Math.floor((catchUpNow-catchUpDayStart)/86400000*DAILY_AI_LIMIT)+1);
-      const catchUpModel=ai.model||null;
-      if(latestCombinedUsed<DAILY_AI_LIMIT&&latestCombinedUsed<catchUpAllowed) {
+      const latestOpen=await getQuota("openrouter");
+      if(!batchResult&&credentials.openRouterKey&&latestOpen.used<OPENROUTER_DAILY_LIMIT) {
         try {
-          if(String(provider).startsWith("kyrune")&&latestKyruneQuota.used<KYRUNE_POOL_DAILY_LIMIT) {
-            aiCatchUp=await analyzeBatch(null,config,"kyrune",catchUpModel||"kyrune-mini-1.0-free");
-          } else if(credentials.openRouterKey&&latestOpenQuota.used<OPENROUTER_DAILY_LIMIT) {
-            aiCatchUp=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
-          }
-          if(aiCatchUp) log("ai_catch_up_batch_completed",{initialBacklog:remainingBefore,remainingBeforeCatchUp:remainingAfterFirst,oldestAgeSeconds,analyzed:aiCatchUp.analyzed||0,provider:aiCatchUp.provider||provider});
-        } catch(catchUpError) {
-          log("ai_catch_up_batch_failed",{remaining:remainingAfterFirst,error:String(catchUpError.message||catchUpError).slice(0,220)});
+          batchResult=await analyzeBatch(credentials.openRouterKey,config,"openrouter");
+          batchProvider="openrouter";
+        } catch(error) {
+          lastFailure=String(error.message||error).slice(0,260);
+          log("openrouter_fallback_failed",{error:lastFailure,remaining});
         }
-      } else {
-        log("ai_catch_up_waiting_for_quota",{remaining:remainingAfterFirst,used:latestCombinedUsed,allowed:catchUpAllowed,limit:DAILY_AI_LIMIT});
       }
+      if(!batchResult||Number(batchResult.analyzed||0)<=0) {
+        log("ai_adaptive_pass_stopped",{pass:pass+1,maxPasses,remaining,lastFailure,kyruneBlocked,preferredModel});
+        break;
+      }
+      passes++;
+      totalAnalyzed+=Number(batchResult.analyzed||0);
+      providerUsed=batchProvider;
+      batches.push({pass:passes,provider:batchProvider,model:batchResult.model||null,analyzed:Number(batchResult.analyzed||0),quota:Number(batchResult.quota||0)});
+      const afterRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
+      const afterRemaining=Number(afterRows[0]?.count||0);
+      log("ai_adaptive_pass_complete",{pass:passes,maxPasses,initialBacklog:remainingBefore,processed:Number(batchResult.analyzed||0),remaining:afterRemaining,provider:batchProvider,model:batchResult.model||null});
+      if(afterRemaining===0) break;
     }
     const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel,credentials):0;
     const scheduledAssigned=await scheduleQueuedPosts();
-    const after=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
-    const remaining=Number(after[0]?.count||0);
-    const result={ok:true,ai,aiCatchUp,provider,urgentPublished,scheduledAssigned,remaining,complete:remaining===0};
+    const after=await query("SELECT count(*)::int AS count,EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
+    const remaining=Number(after[0]?.count||0),oldestAgeSeconds=Number(after[0]?.oldest_age_seconds||0);
+    const latestOpen=await getQuota("openrouter"),latestKyrune=await getQuota("kyrune");
+    const result={
+      ok:true,passes,maxPasses,analyzed:totalAnalyzed,batches,provider:providerUsed,
+      urgentPublished,scheduledAssigned,remaining,oldestAgeSeconds,complete:remaining===0,
+      quota:{kyruneUsed:latestKyrune.used,kyruneLimit:KYRUNE_POOL_DAILY_LIMIT,openrouterUsed:latestOpen.used,openrouterLimit:OPENROUTER_DAILY_LIMIT},
+      poolPausedUntil:kyruneBlocked&&pauseUntil?new Date(pauseUntil).toISOString():null
+    };
+    if(remaining>0) log("ai_adaptive_backlog_remains",{remaining,oldestAgeSeconds,passes,maxPasses,quota:result.quota});
     log("ai_worker_tick_complete",result);
     return result;
   } catch(error) {
