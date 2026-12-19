@@ -115,9 +115,9 @@ function stripHtml(value) {
 }
 function extractTelegramMedia(block) {
   const patterns = [
-    /background-image\s*:\s*url\(\s*['"]?(https?:\/\/[^)'"]+)/i,
-    /<video\b[^>]*\bposter=['"](https?:\/\/[^'"]+)/i,
-    /<img\b[^>]*\bsrc=['"](https?:\/\/[^'"]+)/i
+    /class="[^"]*\\btgme_widget_message_photo_wrap\\b[^"]*"[^>]*style="[^"]*background-image\\s*:\\s*url\\(\\s*['"]?(https?:\\/\\/[^)'"]+)/i,
+    /class="[^"]*\\btgme_widget_message_video_thumb\\b[^"]*"[^>]*style="[^"]*background-image\\s*:\\s*url\\(\\s*['"]?(https?:\\/\\/[^)'"]+)/i,
+    /<video\\b[^>]*\\bposter=['"](https?:\\/\\/[^'"]+)/i
   ];
   for (const pattern of patterns) {
     const match = String(block||"").match(pattern);
