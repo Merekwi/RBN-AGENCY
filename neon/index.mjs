@@ -523,9 +523,16 @@ async function runTick() {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
     if (!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized; encrypted secrets preserved");
     const collection=await collectSources(config);
-    let ai={analyzed:0};
-    if (credentials.openRouterKey) ai=await analyzeBatch(credentials.openRouterKey,config);
-    else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
+    let ai={analyzed:0,batches:0,quota:0};
+    if (credentials.openRouterKey) {
+      for(let batch=0;batch<3;batch++) {
+        const part=await analyzeBatch(credentials.openRouterKey,config);
+        ai.analyzed+=Number(part.analyzed||0);
+        ai.quota=Number(part.quota||ai.quota);
+        ai.batches++;
+        if(Number(part.analyzed||0)<MAX_AI_BATCH || part.reason==="daily_limit") break;
+      }
+    } else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
     const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel);
     const scheduledAssigned=await scheduleQueuedPosts();
     const result={ok:true,collection,ai,urgentPublished,scheduledAssigned};
