@@ -657,8 +657,8 @@ function isNonRussianEditorialItem(item) {
     {value:item?.headline,min:12},
     {value:item?.summary,min:28},
     {value:item?.why_it_matters,min:24},
-    {value:item?.topic,min:8},
-    {value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:12},
+    {value:item?.topic,min:6},
+    {value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:8},
     {value:item?.claims,min:28},
     {value:item?.uncertainties,min:28}
   ];
@@ -670,19 +670,6 @@ function isNonRussianEditorialItem(item) {
     const latin=value.match(/\p{Script=Latin}/gu)||[];
     return latin.length>=field.min&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
   });
-}
-async function requeueNonRussianPendingPosts() {
-  const rows=await query("SELECT id,headline,summary,why_it_matters,topic,regions,claims,uncertainties FROM public.news_posts WHERE status IN ('queued','scheduled') ORDER BY scheduled_at ASC NULLS LAST,id ASC");
-  let requeued=0;
-  for(const post of rows) {
-    if(!isNonRussianEditorialItem(post)) continue;
-    const changed=await query("UPDATE public.news_posts SET status='new',importance=NULL,topic=NULL,regions=NULL,urgency='normal',headline=NULL,summary=NULL,why_it_matters=NULL,certainty=NULL,corroborating_sources=1,claims=NULL,uncertainties=NULL,verification_status=NULL,verification_summary=NULL,scheduled_at=NULL WHERE id=$1 AND status IN ('queued','scheduled') RETURNING id",[post.id]);
-    if(changed.length) {
-      requeued++;
-      log("non_russian_article_requeued_for_translation",{postId:Number(post.id),headlinePreview:String(post.headline||"").slice(0,100)});
-    }
-  }
-  return requeued;
 }
 
 function analysisPrompt(posts) {
@@ -1797,7 +1784,6 @@ async function runDailyDigest() {
 
 async function scheduleQueuedPosts() {
   await pruneRecentDuplicates();
-  const requeuedForTranslation=await requeueNonRussianPendingPosts();
   const rows=await query(\`
     WITH pending AS (
       SELECT id,importance,posted_at,status,scheduled_at
@@ -1827,14 +1813,23 @@ async function scheduleQueuedPosts() {
   if(rows.length) {
     const queueDepth=rows.length;
     const gapSeconds=queueDepth>=9?15:queueDepth>=4?30:60;
-    log("publication_slots_assigned",{count:rows.length,gapSeconds,requeuedForTranslation,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
+    log("publication_slots_assigned",{count:rows.length,gapSeconds,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
   }
   return rows.length;
 }
 
 async function runPublicationTick() {
   await pruneRecentDuplicates();
-  const requeuedForTranslation=await requeueNonRussianPendingPosts();
+  const pendingLanguageRows=await query("SELECT id,headline,summary,why_it_matters,topic,regions,claims,uncertainties FROM public.news_posts WHERE status='scheduled' ORDER BY scheduled_at ASC NULLS LAST,id ASC");
+  let requeuedForTranslation=0;
+  for(const pending of pendingLanguageRows) {
+    if(!isNonRussianEditorialItem(pending)) continue;
+    const changed=await query("UPDATE public.news_posts SET status='new',importance=NULL,topic=NULL,regions=NULL,urgency='normal',headline=NULL,summary=NULL,why_it_matters=NULL,certainty=NULL,corroborating_sources=1,claims=NULL,uncertainties=NULL,verification_status=NULL,verification_summary=NULL,scheduled_at=NULL WHERE id=$1 AND status='scheduled' RETURNING id",[pending.id]);
+    if(changed.length) {
+      requeuedForTranslation++;
+      log("non_russian_article_requeued_for_translation",{postId:Number(pending.id)});
+    }
+  }
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
   const dueRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='scheduled' AND scheduled_at<=now()");
