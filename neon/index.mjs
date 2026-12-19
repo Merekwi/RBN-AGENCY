@@ -1839,7 +1839,7 @@ async function runDailyDigest() {
 
 async function scheduleQueuedPosts() {
   await pruneRecentDuplicates();
-  const rows=await query(\`
+  const rows=await query(`
     WITH pending AS (
       SELECT id,importance,posted_at,status,scheduled_at,topic
       FROM public.news_posts
@@ -1886,7 +1886,7 @@ async function scheduleQueuedPosts() {
     FROM ranked,params,base
     WHERE p.id=ranked.id
     RETURNING p.id,p.scheduled_at
-  \`);
+  `);
   if(rows.length) {
     const queueDepth=rows.length;
     const gapSeconds=queueDepth>=9?15:queueDepth>=4?30:60;
@@ -1902,7 +1902,7 @@ async function runPublicationTick() {
   const dueRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='scheduled' AND scheduled_at<=now()");
   const dueCount=Number(dueRows[0]?.count||0);
   const batchLimit=dueCount>=9?3:dueCount>=3?2:1;
-  const claimed=await query(\`
+  const claimed=await query(`
     WITH candidate AS (
       SELECT id FROM public.news_posts
       WHERE status='scheduled' AND scheduled_at<=now()
@@ -1912,7 +1912,7 @@ async function runPublicationTick() {
     UPDATE public.news_posts p SET status='publishing'
     FROM candidate c WHERE p.id=c.id
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
-  \`,[batchLimit]);
+  `,[batchLimit]);
   if(!claimed.length) return {published:0,waiting:true,dueCount};
   let sent=0;
   const interPostDelayMs=dueCount>=9?5000:8000;
