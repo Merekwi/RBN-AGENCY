@@ -3,7 +3,7 @@
 This folder contains the recoverable Node.js 24 source deployed as the `rbnagency` Neon Function.
 
 ## Files
-- `index.mjs`: setup panel, session login, PostgreSQL access, Telegram collector with source-photo/video/Telegraph article extraction, cross-source story deduplication, OpenRouter classifier, expanded licensed-image search, and digest worker.
+- `index.mjs`: setup panel, session login, PostgreSQL access, Telegram collector with source-photo/video/Telegraph article extraction, cross-source story deduplication, OpenRouter classifier, expanded licensed-image search, editorial article formatting, and the Moscow-time daily roundup worker.
 - `neon-driver.mjs`: vendored `@neondatabase/serverless` 1.2.2 bundle (MIT), used for HTTP PostgreSQL queries without an external runtime install.
 
 ## Runtime secrets
@@ -34,7 +34,7 @@ The database stores public settings in `news_app_config.public_config` and encry
 - RBN has an internal cap of 150 image-generation attempts per UTC day. Cloudflare Workers AI free allowance is shared across the account and measured in 10,000 Neurons/day; this cap is a safety ceiling, not a guarantee if other Cloudflare AI workloads consume the shared allowance.
 - Add the Cloudflare API Token and Account ID in the authenticated `/setup` panel under “Фотографии и ИИ-иллюстрации”. The token is stored inside `news_app_config.encrypted_secrets` using the existing AES-256-GCM scheme, never sent back to the browser. The token must have Workers AI Read and Workers AI Edit permissions.
 - Urgent items are published separately; regular items are queued and released as individual news cards one per minute.
-- At 22:00 Europe/Amsterdam, a separate daily roundup selects up to eight of the day's most important published stories, sends one compact Telegram post, and pins it. The next evening's roundup is pinned before the previous roundup is unpinned. A pending message ID is stored so a temporary pin failure can be retried without sending duplicate digests.
+- At 22:00 Europe/Moscow (19:00 UTC year-round), a separate daily roundup selects up to eight of the day's most important published stories using Moscow calendar-day boundaries, sends one editorially formatted Telegram post, and pins it. The new roundup is pinned before the previous RBN roundup is unpinned. A pending message ID is stored so a temporary pin failure can be retried without sending duplicate digests.
 - The worker compares only the monitored Telegram sources. There is no independent web fact-check in this deployment; single-source claims are labelled as unverified, and statements by parties are attributed.
 
 ## Cron
@@ -43,8 +43,7 @@ The Neon Function Trigger should call:
 - `news-collector-1m`: private `/internal/collect/<token>` path, every minute (`* * * * *` UTC).
 - `news-ai-worker-5m`: private `/internal/ai-boost/<token>` path, every five minutes (`*/5 * * * *` UTC).
 - `news-publisher-1m`: private `/internal/publish/<token>` path, every minute (`* * * * *` UTC).
-- `news-daily-digest-22-cet`: every five minutes during 21:00–21:55 UTC; runs only when local Amsterdam time is 22:xx (winter).
-- `news-daily-digest-22-cest`: every five minutes during 20:00–20:55 UTC; runs only when local Amsterdam time is 22:xx (summer).
+- `news-daily-digest-22-moscow`: every five minutes during 19:00–19:55 UTC; runs only when Moscow local time is 22:xx. Moscow does not switch to daylight saving time.
 
 All private route tokens are stored in `news_runtime_state` under `rbn_internal_route`. Do not copy them into source files.
 
