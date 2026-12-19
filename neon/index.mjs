@@ -652,9 +652,23 @@ function hasSubstantiveRiaBody(text) {
   const first=lines[0],rest=lines.slice(1).join(" ");
   return rest.length>=65&&!repeatsSourceHeadline(first,rest);
 }
+function isNonRussianEditorialItem(item) {
+  const editorialText=[
+    item?.headline,item?.summary,item?.why_it_matters,item?.topic,
+    Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,
+    item?.claims,item?.uncertainties
+  ].filter(Boolean).join(" ");
+  const letters=editorialText.match(/\p{L}/gu)||[];
+  if(letters.length<45) return false;
+  const cyrillic=editorialText.match(/\p{Script=Cyrillic}/gu)||[];
+  const latin=editorialText.match(/\p{Script=Latin}/gu)||[];
+  return latin.length>=45&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
+}
+
 function analysisPrompt(posts) {
   return [
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
+    "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Сохраняй написание имён, официальных названий, брендов и общепринятых аббревиатур, но весь остальной текст должен быть русским. Не добавляй и не меняй факты.",
     "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean). Не пропускай id.",
     "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов.",
     "ДЛИНА: summary — 1-2 коротких предложения, обычно 180-320 символов, жёсткий максимум 420 символов. Сразу сообщай суть: кто, что сделал или произошло, где и когда, если известно. Не добавляй длинную предысторию, общие рассуждения, повторы заголовка и фразы ради объёма. why_it_matters — необязательная дополнительная мысль, максимум одно короткое предложение до 130 символов; оставляй пустой строкой, если она ничего конкретного не добавляет.",
@@ -831,20 +845,46 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     result=normalizeAiResult(retryContent,safePosts);
     log("kyrune_output_retry_succeeded",{responseLength:String(retryContent||"").length,itemCount:result.items.length});
   }
+  const languageIssues=result.items.filter(isNonRussianEditorialItem);
+  if(languageIssues.length) {
+    const latestQuota=await getQuota(provider);
+    if(latestQuota.used<providerLimit) {
+      await setQuota(latestQuota.key,latestQuota.used+1);
+      const correctionMessages=[
+        ...messages,
+        {role:"assistant",content:JSON.stringify(result)},
+        {role:"user",content:"Исправь язык публикации. В перечисленных выше объектах items переведи на естественный русский язык все редакционные текстовые поля: headline, summary, why_it_matters, topic, regions, claims, uncertainties. Сохрани смысл и все факты. Не меняй id, is_news, importance, urgency, certainty, corroborating_sources, duplicate_of и should_publish. Не переводи имена собственные, бренды и официальные названия. Верни полный JSON-объект со всеми исходными id, только JSON без Markdown и пояснений."}
+      ];
+      try {
+        const correctedContent=provider==="kyrune"
+          ? await kyrunePoolChat(correctionMessages,model)
+          : await openRouterChat(apiKey,model,correctionMessages,9000);
+        const correctedResult=normalizeAiResult(correctedContent,safePosts);
+        const correctedById=new Map(correctedResult.items.map(item=>[Number(item.id),item]));
+        result={...result,items:result.items.map(item=>correctedById.get(Number(item.id))||item)};
+        log("ai_russian_language_retry_completed",{provider,requested:languageIssues.length});
+      } catch(languageError) {
+        log("ai_russian_language_retry_failed",{provider,error:String(languageError.message||languageError).slice(0,200)});
+      }
+    } else {
+      log("ai_russian_language_retry_skipped_quota",{provider,requested:languageIssues.length,used:latestQuota.used,limit:providerLimit});
+    }
+  }
   let analyzed=0;
   const byId=new Map(result.items.map(item=>[Number(item.id),item]));
   for (const post of safePosts) {
     const item=byId.get(post.id); if (!item) continue;
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
-    const isNews=item.is_news===true&&item.should_publish!==false;
+    const languageRejected=isNonRussianEditorialItem(item);
+    const isNews=item.is_news===true&&item.should_publish!==false&&!languageRejected;
     const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
     const sourceHeadline=String(post.text||"").split(/\r?\n/)[0].trim();
     const headlineEcho=repeatsSourceHeadline(sourceHeadline,String(item.summary||""));
     const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
-    const editorialRejected=headlineEcho||insufficientRiaSource;
+    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
-    if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,summaryLength:String(item.summary||"").length});
+    if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,summaryLength:String(item.summary||"").length});
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
     const fields={topic:String(item.topic||"Международные события").slice(0,120),headline:String(item.headline||"Новостное сообщение").slice(0,400),
@@ -861,7 +901,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     }
     analyzed++;
   }
-  const usedNow=provider==="kyrune"?Number((await getQuota("kyrune")).used):quota.used+1;
+  const usedNow=Number((await getQuota(provider)).used);
   log("ai_batch_processed",{analyzed,quota:usedNow,provider,model});
   return {analyzed,quota:usedNow,provider,model};
 }
@@ -1737,51 +1777,80 @@ async function runDailyDigest() {
 
 async function scheduleQueuedPosts() {
   await pruneRecentDuplicates();
-  const rows=await query(`
-    WITH base AS (
-      SELECT GREATEST(now()+interval '2 minutes',
-        COALESCE(MAX(scheduled_at)+interval '1 minute',now()+interval '2 minutes')) AS first_at
-      FROM public.news_posts WHERE status IN ('scheduled','publishing')
+  const rows=await query(\`
+    WITH pending AS (
+      SELECT id,importance,posted_at,status,scheduled_at
+      FROM public.news_posts
+      WHERE status IN ('queued','scheduled')
     ), ranked AS (
-      SELECT id,row_number() OVER (ORDER BY importance DESC,posted_at ASC,id ASC) AS rn
-      FROM public.news_posts WHERE status='queued'
+      SELECT id,row_number() OVER (ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
+      FROM pending
+    ), params AS (
+      SELECT COUNT(*)::int AS queue_depth,
+        CASE WHEN COUNT(*)>=9 THEN 15 WHEN COUNT(*)>=4 THEN 30 ELSE 60 END AS gap_seconds
+      FROM pending
+    ), base AS (
+      SELECT GREATEST(
+        now()+interval '10 seconds',
+        COALESCE(MIN(scheduled_at) FILTER (WHERE status='scheduled'),now()+interval '10 seconds')
+      ) AS first_at
+      FROM pending
     )
     UPDATE public.news_posts p
-    SET status='scheduled',scheduled_at=base.first_at+(ranked.rn-1)*interval '1 minute'
-    FROM ranked,base WHERE p.id=ranked.id
+    SET status='scheduled',
+        scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*params.gap_seconds)::double precision)
+    FROM ranked,params,base
+    WHERE p.id=ranked.id
     RETURNING p.id,p.scheduled_at
-  `);
-  if(rows.length) log("publication_slots_assigned",{count:rows.length,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
+  \`);
+  if(rows.length) {
+    const queueDepth=rows.length;
+    const gapSeconds=queueDepth>=9?15:queueDepth>=4?30:60;
+    log("publication_slots_assigned",{count:rows.length,gapSeconds,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
+  }
   return rows.length;
 }
+
 async function runPublicationTick() {
   await pruneRecentDuplicates();
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
-  const claimed=await query(`
+  const dueRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='scheduled' AND scheduled_at<=now()");
+  const dueCount=Number(dueRows[0]?.count||0);
+  const batchLimit=dueCount>=9?3:dueCount>=3?2:1;
+  const claimed=await query(\`
     WITH candidate AS (
       SELECT id FROM public.news_posts
       WHERE status='scheduled' AND scheduled_at<=now()
-      ORDER BY scheduled_at ASC,id ASC
-      FOR UPDATE SKIP LOCKED LIMIT 1
+      ORDER BY scheduled_at ASC,importance DESC NULLS LAST,id ASC
+      FOR UPDATE SKIP LOCKED LIMIT $1
     )
     UPDATE public.news_posts p SET status='publishing'
     FROM candidate c WHERE p.id=c.id
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
-  `);
-  if(!claimed.length) return {published:0,waiting:true};
-  const post=claimed[0];
-  try {
-    await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
-    await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
-    log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline});
-    return {published:1,postId:Number(post.id)};
-  } catch(error) {
-    await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+interval '1 minute' WHERE id=$1",[post.id]);
-    log("scheduled_article_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
-    throw error;
+  \`,[batchLimit]);
+  if(!claimed.length) return {published:0,waiting:true,dueCount};
+  let sent=0;
+  const interPostDelayMs=dueCount>=9?5000:8000;
+  for(let index=0;index<claimed.length;index++) {
+    const post=claimed[index];
+    if(index>0) await new Promise(resolve=>setTimeout(resolve,interPostDelayMs));
+    try {
+      await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
+      await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1",[post.id]);
+      sent++;
+      log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline,batchPosition:index+1,batchSize:claimed.length});
+    } catch(error) {
+      for(const retryPost of claimed.slice(index)) {
+        await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+interval '1 minute' WHERE id=$1 AND status='publishing'",[retryPost.id]);
+      }
+      log("scheduled_article_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200),requeued:claimed.length-index});
+      break;
+    }
   }
+  return {published:sent,waiting:sent===0,dueCount,batchLimit,claimed:claimed.length};
 }
+
 async function acquireLock() {
   const rows=await query("UPDATE public.news_worker_lock SET locked_until=now()+interval '3 minutes' WHERE id=true AND locked_until<now() RETURNING id");
   return rows.length>0;
