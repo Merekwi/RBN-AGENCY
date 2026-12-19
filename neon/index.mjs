@@ -929,16 +929,32 @@ async function pruneRecentDuplicates() {
 function deriveSourceEditorialFallback(post) {
   const raw=String(post?.text||"").replace(/\r/g,"").trim();
   const lines=raw.split("\n").map(line=>stripHtml(line).replace(/\s+/g," ").trim()).filter(Boolean);
+  let titleRaw="",summary="";
   const titleIndex=lines.findIndex(line=>{
     const clean=line.replace(/^[^\p{L}\p{N}]+/u,"").trim();
     return clean.length>=18&&!/^https?:\/\//i.test(clean);
   });
-  const titleRaw=titleIndex>=0?lines[titleIndex]:lines[0]||"";
-  const headline=titleRaw.replace(/^[^\p{L}\p{N}]+/u,"").replace(/\s+/g," ").trim().slice(0,180);
-  const remainder=lines.filter((line,index)=>index!==titleIndex).join(" ").trim();
-  const cleanedRemainder=remainder.startsWith(headline)?remainder.slice(headline.length).trim():remainder;
-  const summary=cleanedRemainder.length>=65?cleanedRemainder:raw.replace(titleRaw,"").replace(/\s+/g," ").trim();
-  return {headline,summary:summary.slice(0,560)};
+  if(titleIndex>=0) {
+    titleRaw=lines[titleIndex];
+    const remainder=lines.filter((line,index)=>index!==titleIndex).join(" ").trim();
+    summary=remainder.startsWith(titleRaw)?remainder.slice(titleRaw.length).trim():remainder;
+  } else {
+    titleRaw=lines[0]||"";
+    summary=lines.slice(1).join(" ").trim();
+  }
+  if(summary.length<65&&raw.length>=150) {
+    const sentences=(raw.match(/[^.!?]+(?:[.!?]+|$)/g)||[]).map(part=>part.trim()).filter(Boolean);
+    if(sentences.length>=2) {
+      const first=sentences[0].replace(/^[^\p{L}\p{N}]+/u,"").trim();
+      const rest=sentences.slice(1).join(" ").trim();
+      if(first.length>=18&&first.length<=190&&rest.length>=65) {
+        titleRaw=first;
+        summary=rest;
+      }
+    }
+  }
+  const headline=String(titleRaw||"").replace(/^[^\p{L}\p{N}]+/u,"").replace(/\s+/g," ").trim().slice(0,180);
+  return {headline,summary:String(summary||"").replace(/\s+/g," ").trim().slice(0,560)};
 }
 function removeRepeatedLeadHeadline(summary,headline) {
   let value=String(summary||"").trim();
@@ -953,6 +969,11 @@ function removeRepeatedLeadHeadline(summary,headline) {
 function isPlaceholderEditorialHeadline(value) {
   const text=String(value||"").replace(/\s+/g," ").trim();
   return text.length<18||/^(?:новостное сообщение|новость|без заголовка|news update|untitled|headline)$/i.test(text);
+}
+function sourceFallbackIsRussian(value) {
+  const letters=String(value||"").match(/\p{L}/gu)||[];
+  const cyrillic=String(value||"").match(/\p{Script=Cyrillic}/gu)||[];
+  return letters.length>=50&&cyrillic.length/Math.max(1,letters.length)>=0.58;
 }
 async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=null) {
   const quota=await getQuota(provider);
@@ -1032,15 +1053,18 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   for (const post of safePosts) {
     const item=byId.get(post.id); if (!item) continue;
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
-    const languageRejected=isNonRussianEditorialItem(item);
-    const isNews=item.is_news===true&&item.should_publish!==false&&!languageRejected;
     const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
     const sourceFallback=deriveSourceEditorialFallback(post);
+    const rawLanguageRejected=isNonRussianEditorialItem(item);
+    const sourceIsRussian=sourceFallbackIsRussian(sourceFallback.headline+" "+sourceFallback.summary);
+    const languageFallback=rawLanguageRejected&&sourceIsRussian&&sourceFallback.headline.length>=18&&sourceFallback.summary.length>=65;
+    const languageRejected=rawLanguageRejected&&!languageFallback;
+    const isNews=item.is_news===true&&item.should_publish!==false&&!languageRejected;
     const modelHeadline=String(item.headline||"").trim();
-    const headlineFallback=isPlaceholderEditorialHeadline(modelHeadline);
+    const headlineFallback=languageFallback||isPlaceholderEditorialHeadline(modelHeadline);
     const editorialHeadline=(headlineFallback?sourceFallback.headline:modelHeadline).slice(0,400);
-    const modelSummary=removeRepeatedLeadHeadline(item.summary,sourceFallback.headline);
-    const summaryFallback=!modelSummary||modelSummary.length<80;
+    const modelSummary=languageFallback?"":removeRepeatedLeadHeadline(item.summary,sourceFallback.headline);
+    const summaryFallback=languageFallback||!modelSummary||modelSummary.length<80;
     const editorialSummary=(summaryFallback?sourceFallback.summary:modelSummary).slice(0,560);
     const headlineMissing=isPlaceholderEditorialHeadline(editorialHeadline);
     const summaryWeak=editorialSummary.length<80;
@@ -1049,7 +1073,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
-    if(headlineFallback||summaryFallback) log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
+    if(headlineFallback||summaryFallback||languageFallback) log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,languageFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
     if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,summaryLength:editorialSummary.length});
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
