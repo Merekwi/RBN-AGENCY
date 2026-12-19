@@ -555,7 +555,144 @@ async function generateCloudflareNewsImage(credentials,post) {
 function generatedImageCaption(post,urgent=false) {
   return formatPhotoCaption(post,urgent)+"\n🖼️ <i>Иллюстрация создана ИИ</i>";
 }
+const COMMONS_API="https://commons.wikimedia.org/w/api.php";
+const COMMONS_STOPWORDS=new Set([
+  "это","как","что","для","при","после","перед","через","около","более","менее","между","также","уже","еще","ещё","только","если","когда","где","который","которая","которые","которое","его","ее","её","они","она","они","этот","эта","эти","этого","этом","быть","будет","были","был","была","есть","нет","может","могут","стали","стал","стала","своей","свой","свои","своего","сегодня","вчера","завтра","сейчас","сообщил","сообщила","сообщили","заявил","заявила","заявили","рассказал","рассказала","отметил","отметила","назвал","назвала","объявил","объявила","принял","приняла","решил","решила","начал","начала","планирует","новый","новая","новое","новые","первый","первая","первые","один","одна","одно","несколько","такой","такая","такие","будут","которых","которому","которой","которым","которыми",
+  "the","and","for","with","from","this","that","these","those","into","onto","over","under","after","before","about","have","has","had","will","would","could","should","their","there","they","them","been","being","was","were","are","is","not","but","than","then","when","where","what","which","who","why","how","says","said","saying","announced","reports","report","according","latest","new","more","most","some","many","one","two","first","last","today","yesterday","tomorrow"
+]);
+function stemImageToken(token) {
+  if(/^[а-яё]+$/i.test(token)) return token.replace(/(?:иями|ями|ами|ого|ему|ому|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|а|я|ы|и|е|у|ю|ь)$/iu,"");
+  if(/^[a-z]+$/i.test(token)) return token.replace(/(?:ing|ed|es|s)$/i,"");
+  return token;
+}
+function imageSearchTokens(value,limit=16) {
+  const tokens=String(value||"").toLowerCase().match(/[a-zа-яё0-9]{3,}/giu)||[];
+  const result=[];
+  for(const raw of tokens) {
+    const token=stemImageToken(raw);
+    if(token.length<3||COMMONS_STOPWORDS.has(raw)||COMMONS_STOPWORDS.has(token)||/^\d+$/.test(token)||result.includes(token)) continue;
+    result.push(token);
+    if(result.length>=limit) break;
+  }
+  return result;
+}
+function commonsField(metadata,key) {
+  const value=metadata?.[key]?.value??metadata?.[key]??"";
+  return stripHtml(String(value).replace(/<br\s*\/?>/gi," ")).replace(/\s+/g," ").trim().slice(0,700);
+}
+function commonsAllowedLicense(metadata) {
+  const name=commonsField(metadata,"LicenseShortName")||commonsField(metadata,"UsageTerms");
+  const url=commonsField(metadata,"LicenseUrl");
+  const combined=(name+" "+url+" "+commonsField(metadata,"Copyrighted")).toLowerCase();
+  if(/non[- ]commercial|\bNC\b|no derivatives|\bND\b|all rights reserved|fair use|nonfree/i.test(combined)) return null;
+  const publicDomain=/public domain|public-domain|\bcc0\b|\bpd[-\s]/i.test(combined);
+  const creativeCommons=/\bcc[-\s]?by(?:[-\s]?sa)?\b|creativecommons\.org\/licenses\/by(?:-sa)?\//i.test(combined);
+  if(!publicDomain&&!creativeCommons) return null;
+  const label=name|| (publicDomain?"Public domain":"Creative Commons");
+  return {label,url:/^https:\/\//i.test(url)?url:(publicDomain?"https://creativecommons.org/publicdomain/mark/1.0/":"https://creativecommons.org/licenses/") ,requiresAttribution:creativeCommons&&!publicDomain};
+}
+function commonsCaptureDate(metadata) {
+  const raw=commonsField(metadata,"DateTimeOriginal");
+  const match=raw.match(/^(\d{4})[:\-](\d{2})[:\-](\d{2})/);
+  return match?match[1]+"-"+match[2]+"-"+match[3]:null;
+}
+function imageCandidateScore(post,page,metadata) {
+  const headlineTokens=imageSearchTokens(post.headline||"",8);
+  const topicTokens=imageSearchTokens(String(post.topic||"")+" "+String(post.regions||""),8);
+  const contextTokens=imageSearchTokens(post.summary||post.text||"",12);
+  const core=[...new Set([...headlineTokens,...topicTokens,...contextTokens])].slice(0,16);
+  if(core.length<2) return null;
+  const description=commonsField(metadata,"ImageDescription");
+  const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
+  const title=String(page.title||"").replace(/^File:/i,"");
+  const metaText=title+" "+description+" "+categories;
+  const candidateTokens=new Set(imageSearchTokens(metaText,120));
+  const matched=core.filter(token=>candidateTokens.has(token));
+  const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
+  const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(String(post.topic||"")+" "+String(post.headline||""));
+  if(matched.length<2) return null;
+  if(headlineTokens.length>=3&&headlineMatched.length<1) return null;
+  if(sensitive&&headlineMatched.length<2) return null;
+  const coverage=matched.length/Math.min(core.length,7);
+  if(coverage<0.28) return null;
+  return {score:matched.length*3+headlineMatched.length*3+Math.round(coverage*10),title,description};
+}
+async function findWikimediaNewsPhoto(post) {
+  const headline=imageSearchTokens(post.headline||"",6);
+  const topical=imageSearchTokens(String(post.topic||"")+" "+String(post.regions||""),4);
+  const context=imageSearchTokens(post.summary||post.text||"",3);
+  const searchTerms=[...new Set([...headline.slice(0,5),...topical.slice(0,3),...context.slice(0,2)])].slice(0,8);
+  if(searchTerms.length<2) return null;
+  const search=encodeURIComponent("filetype:bitmap "+searchTerms.join(" "));
+  const url=COMMONS_API+"?action=query&generator=search&gsrsearch="+search+"&gsrnamespace=6&gsrlimit=12&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1280&cllimit=12&format=json&formatversion=2";
+  try {
+    const response=await fetch(url,{headers:{"user-agent":"RBNAgency/2.3 (news photo licensing and attribution)","accept":"application/json"},signal:AbortSignal.timeout(12000)});
+    if(!response.ok) throw new Error("Wikimedia Commons HTTP "+response.status);
+    const data=await response.json();
+    const pages=Array.isArray(data?.query?.pages)?data.query.pages:[];
+    const candidates=[];
+    for(const page of pages) {
+      const info=page?.imageinfo?.[0];
+      if(!info) continue;
+      const mime=String(info.mime||"").toLowerCase();
+      if(!["image/jpeg","image/png","image/webp"].includes(mime)) continue;
+      if(Number(info.width||0)<640||Number(info.height||0)<360) continue;
+      const metadata=info.extmetadata||{};
+      const license=commonsAllowedLicense(metadata);
+      if(!license) continue;
+      const author=commonsField(metadata,"Artist")||commonsField(metadata,"Credit");
+      if(license.requiresAttribution&&!author) continue;
+      const description=commonsField(metadata,"ImageDescription");
+      const searchable=String(page.title||"")+" "+description;
+      if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(searchable)) continue;
+      let imageUrl=String(info.thumburl||info.url||"");
+      let parsedUrl;
+      try{parsedUrl=new URL(imageUrl);}catch{continue;}
+      if(parsedUrl.protocol!=="https:"||parsedUrl.hostname!=="upload.wikimedia.org") continue;
+      const scored=imageCandidateScore(post,page,metadata);
+      if(!scored) continue;
+      const captureDate=commonsCaptureDate(metadata);
+      const pageUrl=String(page.fullurl||page.canonicalurl||("https://commons.wikimedia.org/wiki/"+encodeURIComponent(String(page.title||"").replace(/ /g,"_"))));
+      candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score:scored.score,title:scored.title});
+    }
+    candidates.sort((a,b)=>b.score-a.score);
+    const selected=candidates[0]||null;
+    if(selected) log("wikimedia_photo_selected",{postId:Number(post.id),title:selected.title,score:selected.score,license:selected.license,captureDate:selected.captureDate});
+    else log("wikimedia_photo_not_found",{postId:Number(post.id),query:searchTerms.join(" ")});
+    return selected;
+  } catch(error) {
+    log("wikimedia_photo_search_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
+    return null;
+  }
+}
+function commonsPhotoCaption(post,photo,urgent=false) {
+  const date=photo.captureDate?" · дата съёмки: "+htmlEscape(photo.captureDate):"";
+  const label=photo.captureDate&&post.posted_at&&new Date(photo.captureDate).getTime()<new Date(post.posted_at).getTime()?"Архивное фото":"Фото-иллюстрация";
+  const author=photo.author?htmlEscape(photo.author.slice(0,140)):"автор не указан";
+  const sourceLink="<a href='"+htmlEscape(photo.pageUrl)+"'>Wikimedia Commons</a>";
+  const licenseLink=photo.licenseUrl?"<a href='"+htmlEscape(photo.licenseUrl)+"'>"+htmlEscape(photo.license)+"</a>":htmlEscape(photo.license);
+  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+label+"</i>: "+author+" · "+sourceLink+" · "+licenseLink+date;
+}
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
+  if(post.media_url) {
+    try {
+      await sendTelegramPhoto(botToken,targetChannel,post.media_url,formatPhotoCaption(post,urgent));
+      log("source_photo_published",{source:post.source,postId:Number(post.id)});
+      return true;
+    } catch(error) {
+      log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,160)});
+    }
+  }
+  const commonsPhoto=await findWikimediaNewsPhoto(post);
+  if(commonsPhoto) {
+    try {
+      await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,commonsPhotoCaption(post,commonsPhoto,urgent));
+      log("wikimedia_photo_published",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate});
+      return true;
+    } catch(error) {
+      log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});
+    }
+  }
   if(cloudflareCredentials?.cloudflareApiToken&&cloudflareCredentials?.cloudflareAccountId) {
     try {
       const generated=await generateCloudflareNewsImage(cloudflareCredentials,post);
@@ -572,19 +709,10 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       log("cloudflare_news_image_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,220)});
     }
   }
-  if (post.media_url) {
-    try {
-      await sendTelegramPhoto(botToken,targetChannel,post.media_url,formatPhotoCaption(post,urgent));
-      log("news_photo_published",{source:post.source,postId:Number(post.id)});
-      return true;
-    } catch(error) {
-      log("news_photo_fallback",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,160)});
-    }
-  }
+  log("news_published_without_image",{source:post.source,postId:Number(post.id)});
   await sendTelegram(botToken,targetChannel,formatNews(post,urgent));
   return true;
 }
-
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
   const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
   let sent=0;
