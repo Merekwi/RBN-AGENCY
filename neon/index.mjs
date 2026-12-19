@@ -140,10 +140,26 @@ function extractTelegramMedia(block) {
     const match = String(block||"").match(pattern);
     if (!match) continue;
     const candidate = decodeEntities(match[1]).trim();
-    try {
-      const parsed = new URL(candidate);
-      if (parsed.protocol === "https:" && candidate.length < 1800) return candidate;
-    } catch {}
+    try { const parsed = new URL(candidate); if (parsed.protocol === "https:" && candidate.length < 1800) return candidate; } catch {}
+  }
+  return null;
+}
+function extractTelegramVideo(block) {
+  const source=String(block||"");
+  for(const match of source.matchAll(/<(?:video|source|a)\b[^>]*>/gi)) {
+    const tag=match[0];
+    const raw=htmlAttribute(tag,"src")||htmlAttribute(tag,"data-src")||htmlAttribute(tag,"data-video-url")||htmlAttribute(tag,"href");
+    const safe=safeArticleVideoUrl(raw,"https://t.me",htmlAttribute(tag,"type"));
+    if(safe) return safe;
+  }
+  const patterns=[
+    /\bdata-video-url\s*=\s*["']([^"']+)["']/gi,
+    /\bdata-src\s*=\s*["']([^"']+\.mp4(?:\?[^"']*)?)["']/gi,
+    /https?:\/\/[^\s"'<>]+\.mp4(?:\?[^\s"'<>]*)?/gi
+  ];
+  for(const pattern of patterns) for(const match of source.matchAll(pattern)) {
+    const safe=safeArticleVideoUrl(decodeEntities(match[1]||match[0]),"https://t.me","video/mp4");
+    if(safe) return safe;
   }
   return null;
 }
@@ -167,7 +183,7 @@ function parseTelegramPosts(username, html) {
     if (text.length<20) continue;
     const dm = block.match(/<time\b[^>]*datetime="([^"]+)"/i);
     const date = dm ? new Date(dm[1]) : new Date();
-    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block)});
+    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block),video_url:extractTelegramVideo(block)});
   }
   return posts.sort((a,b)=>a.message_id-b.message_id);
 }
@@ -212,84 +228,110 @@ function extractRssImage(item,articleUrl) {
   }
   return null;
 }
+function safeArticleVideoUrl(candidate,articleUrl,declaredType="") {
+  try {
+    const source=new URL(articleUrl),parsed=new URL(String(candidate||"").trim(),source);
+    if(parsed.protocol!=="https:"||parsed.username||parsed.password) return null;
+    const host=parsed.hostname.toLowerCase(),sourceHost=source.hostname.toLowerCase();
+    const sameHost=host===sourceHost||host.endsWith("."+sourceHost);
+    const telegramCdn=host==="telesco.pe"||host.endsWith(".telesco.pe");
+    if(!sameHost&&!telegramCdn) return null;
+    const path=parsed.pathname.toLowerCase();
+    if(/(?:logo|avatar|favicon|sprite|tracking)/i.test(path)||/\.m3u8$/i.test(path)) return null;
+    if(!/\.(?:mp4|m4v)$/i.test(path)&&!/video\/(?:mp4|x-m4v)/i.test(String(declaredType||""))) return null;
+    parsed.hash="";
+    return parsed.toString();
+  } catch { return null; }
+}
 function parseArticlePage(html,articleUrl) {
-  const source=String(html||"").slice(0,2500000);
-  const meta={};
+  const source=String(html||"").slice(0,2500000),meta={};
   for(const match of source.matchAll(/<meta\b[^>]*>/gi)) {
     const tag=match[0],key=(htmlAttribute(tag,"property")||htmlAttribute(tag,"name")||htmlAttribute(tag,"itemprop")).toLowerCase();
     const value=htmlAttribute(tag,"content");
     if(key&&value&&!meta[key]) meta[key]=value;
   }
-  let jsonBody="",jsonImage="";
+  let jsonBody="",jsonImage="",jsonVideo="";
   function visitJson(value,depth=0) {
     if(depth>8||value==null) return;
-    if(Array.isArray(value)){for(const item of value.slice(0,40)) visitJson(item,depth+1);return;}
+    if(Array.isArray(value)){for(const item of value.slice(0,40))visitJson(item,depth+1);return;}
     if(typeof value!=="object") return;
-    if(!jsonBody&&typeof value.articleBody==="string") jsonBody=value.articleBody;
-    if(!jsonBody&&typeof value.description==="string"&&value.description.length>100) jsonBody=value.description;
+    if(!jsonBody&&typeof value.articleBody==="string")jsonBody=value.articleBody;
+    if(!jsonBody&&typeof value.description==="string"&&value.description.length>100)jsonBody=value.description;
     if(!jsonImage) {
-      const image=value.image||value.thumbnailUrl||value.contentUrl;
+      const image=value.image||value.thumbnailUrl;
       const candidate=typeof image==="string"?image:Array.isArray(image)?(typeof image[0]==="string"?image[0]:image[0]?.url):(image?.url||image?.contentUrl);
-      if(candidate) jsonImage=String(candidate);
+      if(candidate)jsonImage=String(candidate);
     }
-    for(const [key,child] of Object.entries(value)) if(key==="@graph"||key==="mainEntity"||key==="itemListElement"||key==="mainEntityOfPage"||key==="hasPart") visitJson(child,depth+1);
+    const type=Array.isArray(value["@type"])?value["@type"].join(" "):String(value["@type"]||"");
+    if(!jsonVideo&&/VideoObject/i.test(type)){const candidate=value.contentUrl||value.url||"";if(candidate)jsonVideo=String(candidate);}
+    for(const [key,child] of Object.entries(value))if(["@graph","mainEntity","itemListElement","mainEntityOfPage","hasPart","video"].includes(key))visitJson(child,depth+1);
   }
   for(const match of source.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
-    if(!/application\/ld\+json/i.test(match[1])) continue;
+    if(!/application\/ld\+json/i.test(match[1]))continue;
     try{visitJson(JSON.parse(match[2].trim()));}catch{}
   }
   const mainMatch=source.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i)||source.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
-  const contentHtml=mainMatch?mainMatch[1]:source;
-  const paragraphTexts=[];
+  const contentHtml=mainMatch?mainMatch[1]:source,paragraphTexts=[];
   for(const match of contentHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)) {
     const value=stripHtml(match[1]).replace(/\s+/g," ").trim();
-    if(value.length<45||/подписывайтесь|читайте также|читайте в|реклама|на правах рекламы|возможно, вам будет интересно|все права защищены/i.test(value)) continue;
-    if(!paragraphTexts.includes(value)) paragraphTexts.push(value);
-    if(paragraphTexts.join(" ").length>=6500) break;
+    if(value.length<45||/подписывайтесь|читайте также|читайте в|реклама|на правах рекламы|возможно, вам будет интересно|все права защищены/i.test(value))continue;
+    if(!paragraphTexts.includes(value))paragraphTexts.push(value);
+    if(paragraphTexts.join(" ").length>=6500)break;
   }
   const articleBody=String(jsonBody||paragraphTexts.join("\n\n")||"").replace(/\s+/g," ").trim();
   const description=String(meta["og:description"]||meta.description||meta["twitter:description"]||"").replace(/\s+/g," ").trim();
   const body=articleBody.length>=70?articleBody:(description.length>=70?description:"");
   const imageCandidates=[meta["og:image:secure_url"],meta["og:image"],meta["twitter:image"],meta["twitter:image:src"],jsonImage];
-  let image=null;
-  for(const candidate of imageCandidates) {image=safeArticleImageUrl(candidate,articleUrl);if(image)break;}
-  return {body:body.slice(0,6500),image};
+  let image=null;for(const candidate of imageCandidates){image=safeArticleImageUrl(candidate,articleUrl);if(image)break;}
+  const videoCandidates=[meta["og:video:secure_url"],meta["og:video"],meta["og:video:url"],meta["twitter:player:stream"],jsonVideo];
+  for(const match of source.matchAll(/<(?:video|source)\b[^>]*>/gi)) {
+    const tag=match[0],candidate=htmlAttribute(tag,"src")||htmlAttribute(tag,"data-src"),type=htmlAttribute(tag,"type");
+    if(candidate)videoCandidates.push({url:candidate,type});
+  }
+  let video=null;
+  for(const candidate of videoCandidates) {
+    const url=typeof candidate==="string"?candidate:candidate?.url;
+    const type=typeof candidate==="string"?(meta["og:video:type"]||""):candidate?.type;
+    video=safeArticleVideoUrl(url,articleUrl,type);if(video)break;
+  }
+  return {body:body.slice(0,6500),image,video};
 }
 async function enrichRiaArticle(post) {
-  if(String(post.source||"")!=="rian_ru"||!post.url) return post;
-  const currentText=String(post.text||"").trim();
-  const needsBody=currentText.length<650;
-  const needsImage=!post.media_url;
-  if(!needsBody&&!needsImage) return post;
+  if(String(post.source||"")!=="rian_ru"||!post.url)return post;
+  const currentText=String(post.text||"").trim(),needsBody=currentText.length<650,needsImage=!post.media_url,needsVideo=!post.video_url;
+  if(!needsBody&&!needsImage&&!needsVideo)return post;
   try {
     const articleUrl=new URL(post.url);
-    if(articleUrl.protocol!=="https:"||!(articleUrl.hostname==="ria.ru"||articleUrl.hostname.endsWith(".ria.ru"))) return post;
+    if(articleUrl.protocol!=="https:"||!(articleUrl.hostname==="ria.ru"||articleUrl.hostname.endsWith(".ria.ru")))return post;
     const response=await fetch(articleUrl.toString(),{
-      headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.3; news article preview)","accept":"text/html,application/xhtml+xml"},
+      headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.5; news article media preview)","accept":"text/html,application/xhtml+xml"},
       signal:AbortSignal.timeout(9000)
     });
-    if(!response.ok) throw new Error("RIA article HTTP "+response.status);
-    const html=await response.text();
-    const parsed=parseArticlePage(html,articleUrl.toString());
-    let text=currentText,media=post.media_url||null;
+    if(!response.ok)throw new Error("RIA article HTTP "+response.status);
+    const parsed=parseArticlePage(await response.text(),articleUrl.toString());
+    let text=currentText,media=post.media_url||null,video=post.video_url||null;
     if(needsBody&&parsed.body) {
-      const normalizedBody=parsed.body.toLowerCase().replace(/\s+/g," ");
-      const normalizedText=text.toLowerCase().replace(/\s+/g," ");
-      if(!normalizedText.includes(normalizedBody.slice(0,Math.min(100,normalizedBody.length)))) {
-        text=[text,parsed.body].filter(Boolean).join("\n\n").slice(0,12000);
-      }
+      const normalizedBody=parsed.body.toLowerCase().replace(/\s+/g," "),normalizedText=text.toLowerCase().replace(/\s+/g," ");
+      if(!normalizedText.includes(normalizedBody.slice(0,Math.min(100,normalizedBody.length))))text=[text,parsed.body].filter(Boolean).join("\n\n").slice(0,12000);
     }
-    if(needsImage&&parsed.image) media=parsed.image;
-    if(text!==currentText||media!==post.media_url) {
-      log("ria_article_enriched",{postId:Number(post.id),addedBody:text.length>currentText.length,foundImage:Boolean(media),textLength:text.length});
-    } else {
-      log("ria_article_no_extra_content",{postId:Number(post.id),bodyLength:parsed.body.length,foundImage:Boolean(parsed.image)});
-    }
-    return {...post,text,media_url:media};
+    if(needsImage&&parsed.image)media=parsed.image;
+    if(needsVideo&&parsed.video)video=parsed.video;
+    if(text!==currentText||media!==post.media_url||video!==post.video_url)log("ria_article_enriched",{postId:Number(post.id),addedBody:text.length>currentText.length,foundImage:Boolean(media),foundVideo:Boolean(video),textLength:text.length});
+    else log("ria_article_no_extra_content",{postId:Number(post.id),bodyLength:parsed.body.length,foundImage:Boolean(parsed.image),foundVideo:Boolean(parsed.video)});
+    return {...post,text,media_url:media,video_url:video};
   } catch(error) {
     log("ria_article_enrichment_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
     return post;
   }
+}
+
+function extractRssVideo(item,articleUrl) {
+  for(const match of String(item||"").matchAll(/<(?:enclosure|media:content|media:group)\b[^>]*>/gi)) {
+    const tag=match[0],raw=htmlAttribute(tag,"url"),type=htmlAttribute(tag,"type"),medium=htmlAttribute(tag,"medium");
+    if(!/video/i.test(type+" "+medium)&&! /\.(?:mp4|m4v)(?:\?|$)/i.test(raw))continue;
+    const safe=safeArticleVideoUrl(raw,articleUrl,type);if(safe)return safe;
+  }
+  return null;
 }
 function parseRiaRss(xml) {
   const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)].slice(0, 30);
@@ -315,7 +357,8 @@ function parseRiaRss(xml) {
       text,
       posted_at: date.toISOString(),
       url: link,
-      media_url: extractRssImage(item,link)
+      media_url: extractRssImage(item,link),
+      video_url: extractRssVideo(item,link)
     });
   }
   return posts.sort((a, b) => a.message_id - b.message_id);
@@ -372,8 +415,8 @@ async function collectSources(config) {
         const cutoff=Date.now()-24*60*60*1000;
         const seedPosts=posts.filter(p=>new Date(p.posted_at).getTime()>=cutoff);
         for (const post of seedPosts) {
-          const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
-            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null]);
+          const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null]);
           summary.inserted+=inserted.length;
         }
         await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO UPDATE SET last_message_id=GREATEST(public.news_source_state.last_message_id,EXCLUDED.last_message_id),updated_at=now()",[username,newest]);
@@ -382,8 +425,8 @@ async function collectSources(config) {
         continue;
       }
       for (const post of posts.filter(p=>p.message_id>lastId)) {
-        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
-          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null]);
+        const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+          [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null]);
         summary.inserted+=inserted.length;
       }
       await query("UPDATE public.news_source_state SET last_message_id=GREATEST(last_message_id,$2),updated_at=now() WHERE source=$1",[username,newest]);
@@ -542,18 +585,102 @@ function analysisPrompt(posts) {
     "Входные сообщения: "+JSON.stringify(posts),
   ].join("\n\n");
 }
+
+const STORY_DUPLICATE_STOPWORDS=new Set(["это","как","что","для","при","после","перед","через","около","более","менее","между","также","уже","еще","если","когда","где","который","которая","которые","которое","его","ее","они","она","этот","эта","эти","быть","будет","были","был","была","есть","нет","может","могут","стали","стал","стала","сегодня","вчера","завтра","сейчас","сообщил","сообщила","сообщили","заявил","заявила","заявили","рассказал","рассказала","отметил","отметила","назвал","назвала","объявил","объявила","принял","приняла","решил","решила","начал","начала","планирует","новый","новая","новое","новые","первый","первая","первые","один","одна","одно","несколько","такой","такая","такие","будут","которых","которому","которой","которым","которыми","the","and","for","with","from","this","that","these","those","into","onto","over","under","after","before","about","have","has","had","will","would","could","should","their","there","they","them","been","being","was","were","are","is","not","but","than","then","when","where","what","which","who","why","how","says","said","saying","announced","reports","report","according","latest","new","more","most","some","many","one","two","first","last","today","yesterday","tomorrow"]);
+const STORY_DUPLICATE_GENERIC=new Set(["germany","росси","украин","европ","герман","москв","берлин","скорая","скор","медик","техник","выезд","полици","поезд","пожар","авари","человек","групп","сообщ","стран","город","област","источ","расслед","дел","заяв","government","police","medical","doctor","ambulance","hospital","train","railway","fire","accident","investigation","report","official","minister","parliament"]);
+function storyTokenSet(value) {
+  const text=String(value||"").toLowerCase().replace(/ё/g,"е"),result=new Set();
+  for(let token of text.match(/[a-zа-я0-9]{2,}/g)||[]) {
+    if(token==="фрг"||token==="germany"||token==="german"||token.startsWith("герман")||token.startsWith("немец"))token="germany";
+    else if(token.startsWith("лжемед")||token.startsWith("фальшив"))token="fake_medics";
+    else if(token.startsWith("выезж")||token.startsWith("выезд")||token.startsWith("вызов")||token==="callout"||token==="callouts")token="callouts";
+    else if(token.startsWith("скор")||token==="ambulance"||token==="ambulances")token="ambulance";
+    else if(token.startsWith("свал")||token.startsWith("утилиз")||token.startsWith("списан")||token.startsWith("отход")||token==="scrap"||token==="discarded")token="discarded";
+    else if(token.startsWith("оборудован")||token.startsWith("техник")||token.startsWith("прибор")||token.startsWith("аппарат")||token==="equipment")token="equipment";
+    else if(token==="расследуют"||token.startsWith("расследован")||token.startsWith("расслед"))token="investigation";
+    else if(token.startsWith("катетер")||token==="физраствор")token="catheter";
+    else token=token.replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой|а|я|ы|и|е|у|ю|ь)$/u,"");
+    if(token.length>=3&&!STORY_DUPLICATE_STOPWORDS.has(token))result.add(token);
+  }
+  if(/лжемед|фальшив.{0,24}мед|поддельн.{0,18}мед|fake\s+(?:medic|paramedic)/i.test(text)&&
+     /фрг|герман|немец|germany|german/i.test(text)&&
+     /скор|выезж|выезд|вызов|ambulance|paramedic/i.test(text)&&
+     /свал|утилиз|списан|отход|оборудован|техник|прибор|аппарат|equipment|scrap/i.test(text)) {
+    result.add("fake_medics_germany_ambulance_incident");
+  }
+  if(/поезд|железнодорож|train|railway/i.test(text)&&/пожар|возгоран|загорел|fire/i.test(text)&&/герман|фрг|germany/i.test(text)&&/\b400\b/.test(text))result.add("germany_train_fire_400");
+  return result;
+}
+function storyOverlap(a,b) {
+  if(!a.size||!b.size)return {count:0,coverage:0,shared:[]};
+  const shared=[...a].filter(token=>b.has(token));
+  return {count:shared.length,coverage:shared.length/Math.min(a.size,b.size),shared};
+}
+function normalizedStoryUrl(value) {
+  try{const url=new URL(String(value||""));url.hash="";url.search="";return url.toString().replace(/\/$/,"").toLowerCase();}catch{return "";}
+}
+function findDuplicateStory(post,candidates) {
+  const postTime=new Date(post.posted_at||0).getTime();
+  const title=String(post.headline||String(post.text||"").split(/\r?\n/)[0]||"").trim();
+  const body=String(post.summary||post.text||"").slice(0,2500);
+  const tokens=storyTokenSet(title+" "+body+" "+String(post.regions||""));
+  const postUrl=normalizedStoryUrl(post.url);
+  let best=null;
+  for(const candidate of candidates) {
+    if(String(candidate.id)===String(post.id))continue;
+    const otherTime=new Date(candidate.posted_at||0).getTime();
+    if(Number.isFinite(postTime)&&Number.isFinite(otherTime)&&Math.abs(postTime-otherTime)>5*24*60*60*1000)continue;
+    const otherUrl=normalizedStoryUrl(candidate.url);
+    if(postUrl&&otherUrl&&postUrl===otherUrl)return {id:candidate.id,score:100,reason:"same_url"};
+    const otherTitle=String(candidate.headline||String(candidate.text||"").split(/\r?\n/)[0]||"").trim();
+    const otherBody=String(candidate.summary||candidate.text||"").slice(0,2500);
+    const otherTokens=storyTokenSet(otherTitle+" "+otherBody+" "+String(candidate.regions||""));
+    const shared=storyOverlap(tokens,otherTokens);
+    if(shared.shared.includes("fake_medics_germany_ambulance_incident")||shared.shared.includes("germany_train_fire_400"))return {id:candidate.id,score:100,reason:"same_specific_event"};
+    const titleOverlap=storyOverlap(storyTokenSet(title),storyTokenSet(otherTitle));
+    const bodyOverlap=storyOverlap(storyTokenSet(body),storyTokenSet(otherBody));
+    const strong=shared.shared.filter(token=>/^\d{2,}$/.test(token)||(token.length>=7&&!STORY_DUPLICATE_GENERIC.has(token)));
+    const sameStory=shared.count>=4&&strong.length>=1&&(titleOverlap.coverage>=0.38||bodyOverlap.coverage>=0.40||shared.coverage>=0.38);
+    if(sameStory) {
+      const score=Math.round(Math.max(titleOverlap.coverage,bodyOverlap.coverage,shared.coverage)*100);
+      if(!best||score>best.score)best={id:candidate.id,score,reason:"cross_source_content_similarity"};
+    }
+  }
+  return best;
+}
+async function pruneRecentDuplicates() {
+  const rows=await query("SELECT id,source,message_id,posted_at,status,headline,summary,text,url,regions FROM public.news_posts WHERE status IN ('new','queued','scheduled','urgent_pending','publishing','published') AND posted_at>=now()-interval '5 days' ORDER BY posted_at ASC,id ASC LIMIT 700");
+  const canonical=rows.filter(row=>row.status==="published"||row.status==="publishing");
+  const pending=rows.filter(row=>row.status!=="published"&&row.status!=="publishing");
+  let skipped=0;
+  for(const post of pending) {
+    const duplicate=findDuplicateStory(post,canonical);
+    if(duplicate) {
+      const reason="Повтор уже опубликованной или запланированной истории (между источниками и разными пачками).";
+      const changed=await query("UPDATE public.news_posts SET status='skipped',verification_status='duplicate',verification_summary=$2 WHERE id=$1 AND status=$3 RETURNING id",[post.id,reason,post.status]);
+      if(changed.length) {
+        skipped++;
+        log("cross_batch_duplicate_skipped",{postId:Number(post.id),duplicateOf:Number(duplicate.id),score:duplicate.score,reason:duplicate.reason,headline:String(post.headline||"").slice(0,140)});
+      }
+    } else canonical.push(post);
+  }
+  if(skipped)log("cross_batch_dedup_sweep",{checked:rows.length,skipped});
+  return {checked:rows.length,skipped};
+}
+
 async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=null) {
   const quota=await getQuota(provider);
   const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
   if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
   const batchLimit=provider==="kyrune"?KYRUNE_AI_BATCH:MAX_AI_BATCH;
-  const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
+  await pruneRecentDuplicates();
+  const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
   if (!posts.length) return {analyzed:0,quota:quota.used,provider};
   const enrichedPosts=await Promise.all(posts.map(post=>enrichRiaArticle(post)));
   for(let i=0;i<posts.length;i++) {
     const before=posts[i],after=enrichedPosts[i];
-    if(String(before.text||"")!==String(after.text||"")||String(before.media_url||"")!==String(after.media_url||"")) {
-      await query("UPDATE public.news_posts SET text=$2,media_url=$3 WHERE id=$1",[before.id,String(after.text||""),after.media_url||null]);
+    if(String(before.text||"")!==String(after.text||"")||String(before.media_url||"")!==String(after.media_url||"")||String(before.video_url||"")!==String(after.video_url||"")) {
+      await query("UPDATE public.news_posts SET text=$2,media_url=$3,video_url=$4 WHERE id=$1",[before.id,String(after.text||""),after.media_url||null,after.video_url||null]);
     }
   }
   const textLimit=provider==="kyrune"?2600:5000;
@@ -705,6 +832,38 @@ async function sendTelegramPhoto(botToken,chatId,photo,caption) {
   log("source_image_downloaded",{host:finalHost,bytes:bytes.byteLength,mime});
   return sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mime,filename);
 }
+
+async function sendTelegramVideo(botToken,chatId,videoUrl,caption,articleUrl="https://t.me") {
+  const safe=safeArticleVideoUrl(videoUrl,articleUrl,"video/mp4");if(!safe)throw new Error("Video URL is not an approved HTTPS MP4 source");
+  const response=await fetch(safe,{headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.5; source video fetch)","accept":"video/mp4,video/*;q=0.9,*/*;q=0.5"},redirect:"follow",signal:AbortSignal.timeout(35000)});
+  if(!response.ok)throw new Error("Source video download HTTP "+response.status);
+  const finalUrl=new URL(response.url||safe);if(!safeArticleVideoUrl(finalUrl.toString(),articleUrl,"video/mp4"))throw new Error("Video redirected to an unapproved host");
+  const declared=String(response.headers.get("content-type")||"").toLowerCase(),bytes=new Uint8Array(await response.arrayBuffer());
+  if(bytes.byteLength>50*1024*1024)throw new Error("Source video exceeds Telegram's 50 MB bot upload limit");
+  if(bytes.byteLength<12000)throw new Error("Source video is too small to be a valid clip");
+  const signature=bytes.length>=12&&String.fromCharCode(...bytes.slice(4,8))==="ftyp";
+  if(!declared.includes("video/mp4")&&!signature)throw new Error("Source URL did not return an MP4 video (content-type: "+declared.slice(0,70)+")");
+  log("source_video_downloaded",{host:finalUrl.hostname,bytes:bytes.byteLength,mime:declared||"video/mp4"});
+  return sendTelegramVideoBytes(botToken,chatId,bytes,caption);
+}
+async function sendTelegramVideoBytes(botToken,chatId,bytes,caption) {
+  if(!(bytes instanceof Uint8Array)||bytes.byteLength<12000||bytes.byteLength>50*1024*1024)throw new Error("Video payload is invalid or too large");
+  const endpoint="https://api.telegram.org/bot"+botToken+"/sendVideo";
+  for(let attempt=1;attempt<=3;attempt++){
+    const form=new FormData();form.set("chat_id",String(chatId));form.set("caption",String(caption).slice(0,1000));form.set("parse_mode","HTML");form.set("supports_streaming","true");
+    form.set("video",new Blob([bytes],{type:"video/mp4"}),"rbn-source-video.mp4");
+    let response,data={};
+    try{response=await fetch(endpoint,{method:"POST",body:form,signal:AbortSignal.timeout(70000)});data=await response.json().catch(()=>({}));}
+    catch(error){if(attempt>=3)throw new Error("Telegram sendVideo network error after 3 attempts: "+String(error.message||error).slice(0,160));log("telegram_video_upload_retry",{attempt,error:String(error.message||error).slice(0,140)});await new Promise(resolve=>setTimeout(resolve,900*attempt));continue;}
+    if(response.ok&&data.ok)return data.result;
+    const description=String(data.description||response.status),retryable=response.status===429||response.status>=500||/temporar|timeout|fetch failed|bad gateway/i.test(description);
+    if(!retryable||attempt>=3)throw new Error("Telegram sendVideo upload failed: "+description.slice(0,180));
+    const retryAfter=Number(data?.parameters?.retry_after)||0;log("telegram_video_upload_retry",{attempt,status:response.status,error:description.slice(0,140)});
+    await new Promise(resolve=>setTimeout(resolve,retryAfter>0?Math.min(5000,retryAfter*1000):900*attempt));
+  }
+  throw new Error("Telegram sendVideo upload failed after retries");
+}
+
 async function sendTelegramPhotoBytes(botToken,chatId,bytes,caption,mimeType="image/jpeg",filename="rbn-photo.jpg") {
   const mime=detectPhotoMime(bytes,mimeType);
   if(!mime||bytes.byteLength>10*1024*1024) throw new Error("Image payload is invalid or too large");
@@ -868,37 +1027,32 @@ function commonsCaptureDate(metadata) {
 function commonsSemanticTokens(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е");
   const rules=[
+    [/лжемед|фальшив.*мед|поддельн.*скор|мошен|аферш|обман/,"fraud scam fake ambulance paramedic emergency medical services"],
+    [/врач|медик|медици|здравоохран|скорая|фельдшер|больниц|пациент|клиник/,"ambulance paramedic doctor hospital medical emergency services healthcare"],
     [/гололед|ледян|снег|мороз|метел|погод|синоптик/,"ice winter snow weather road"],
-    [/пожар|возгоран|горел|дым/,"fire smoke building"],
-    [/дтп|авари|столкнов|сбил|наезд|поезд|железнодорож|самолет|самолет|авиац/,"traffic accident railway train airplane"],
+    [/пожар|возгоран|горел|дым/,"fire smoke building firefighters"],
+    [/дтп|авари|столкнов|сбил|наезд|поезд|железнодорож|самолет|авиац/,"traffic accident railway train airplane crash"],
     [/дрон|бпла|беспилот|квадрокоптер/,"drone unmanned aircraft"],
     [/взрыв|обстрел|удар|ракет|атак|бомбард|войн|военн/,"military conflict missile strike"],
     [/протест|митинг|демонстрац|забастов/,"protest demonstration"],
     [/выбор|президент|парламент|депутат|министр|правительств|политик/,"election parliament government"],
+    [/суд|обвин|прокурат|следств|приговор|арест|полици|подозреваем/,"court trial judge police arrest crime"],
+    [/краж|грабеж|убийств|мошеннич|преступлен|уголовн|криминал/,"crime police investigation"],
     [/хакер|троян|вирус|уязвим|кибер|сбой|мессенджер|приложен/,"cybersecurity computer smartphone"],
     [/футбол|хоккей|баскетбол|теннис|матч|спорт|гол|клуб|команд/,"football soccer hockey sport match"],
-    [/москв/,"Moscow"],
-    [/петербург|санкт.?петербург/,"Saint Petersburg"],
-    [/брянск/,"Bryansk"],
-    [/запорож/,"Zaporizhzhia"],
-    [/париж/,"Paris"],
-    [/берлин/,"Berlin"],
-    [/франц/,"France"],
-    [/герман|фрг/,"Germany"],
-    [/чех/,"Czech Republic"],
-    [/эстон/,"Estonia"],
-    [/украин/,"Ukraine"],
-    [/росси/,"Russia"],
-    [/америк|сша|соединенн.?штат/,"United States"],
-    [/израил/,"Israel"],
-    [/иран/,"Iran"],
-    [/китай|пекин/,"China Beijing"],
-    [/турци|стамбул/,"Turkey Istanbul"]
+    [/школ|университет|студент|ученик|образован/,"school university students education"],
+    [/строитель|здан|дом|недвижим|архитектур|инфраструктур/,"building construction architecture infrastructure"],
+    [/экономик|банк|бирж|акци|рубл|евро|доллар|инфляц|рынок/,"economy bank stock exchange currency market"],
+    [/москв/,"Moscow"],[/петербург|санкт.?петербург/,"Saint Petersburg"],[/брянск/,"Bryansk"],[/запорож/,"Zaporizhzhia"],
+    [/париж/,"Paris"],[/берлин/,"Berlin"],[/франц/,"France"],[/герман|фрг|немец/,"Germany"],[/чех/,"Czech Republic"],
+    [/эстон/,"Estonia"],[/украин/,"Ukraine"],[/росси/,"Russia"],[/америк|сша|соединенн.?штат/,"United States"],
+    [/израил/,"Israel"],[/иран/,"Iran"],[/китай|пекин/,"China Beijing"],[/турци|стамбул/,"Turkey Istanbul"]
   ];
   const out=[];
-  for(const [pattern,terms] of rules) if(pattern.test(text)) for(const token of terms.split(" ")) if(!out.includes(token.toLowerCase())) out.push(token.toLowerCase());
+  for(const [pattern,terms] of rules)if(pattern.test(text))for(const token of terms.split(" "))if(!out.includes(token.toLowerCase()))out.push(token.toLowerCase());
   return out;
 }
+
 function imageCandidateScore(post,page,metadata) {
   const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",8),...commonsSemanticTokens(post.headline||"")])].slice(0,14);
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
@@ -923,75 +1077,56 @@ function imageCandidateScore(post,page,metadata) {
   return {score:matched.length*3+headlineMatched.length*3+Math.round(coverage*10),title,description};
 }
 async function findWikimediaNewsPhoto(post) {
-  const headline=imageSearchTokens(post.headline||"",8);
-  const topical=imageSearchTokens(String(post.topic||"")+" "+String(post.regions||""),5);
-  const context=imageSearchTokens(post.summary||post.text||"",3);
-  const translated=commonsSemanticTokens(String(post.headline||"")+" "+String(post.topic||"")+" "+String(post.regions||""));
-  const eventTerms=new Set(["ice","fire","traffic","accident","train","airplane","drone","military","protest","election","parliament","government","cybersecurity","football","soccer","hockey","basketball","tennis","earthquake","flood","storm"]);
+  const headline=imageSearchTokens(post.headline||"",10),topical=imageSearchTokens(String(post.topic||"")+" "+String(post.regions||""),6),context=imageSearchTokens(post.summary||post.text||"",5);
+  const sourceText=String(post.headline||"")+" "+String(post.topic||"")+" "+String(post.regions||"")+" "+String(post.summary||"");
+  const translated=commonsSemanticTokens(sourceText);
+  const eventTerms=new Set(["ice","fire","firefighters","traffic","accident","train","railway","airplane","drone","military","protest","election","parliament","government","cybersecurity","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","medical","ambulance","paramedic","doctor","hospital","police","court","crime","fraud","scam","construction","school","university","economy","bank"]);
   const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","czech","republic"]);
-  const event=translated.find(token=>eventTerms.has(token))||null;
-  const place=translated.find(token=>placeTerms.has(token))||null;
-  const identity=[...new Set([...headline,...topical,...context])].filter(token=>!COMMONS_STOPWORDS.has(token)).slice(0,3);
-  const plans=[];
-  if(event&&place) plans.push([event,place]);
-  if(event&&identity[0]) plans.push([event,identity[0]]);
-  if(place&&identity[0]) plans.push([place,identity[0]]);
-  if(event) plans.push([event]);
-  if(!plans.length&&identity.length) plans.push(identity.slice(0,2));
+  const events=[...new Set(translated.filter(token=>eventTerms.has(token)))],place=translated.find(token=>placeTerms.has(token))||null;
+  const concepts=translated.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token));
+  const identity=[...new Set([...headline,...topical,...context])].filter(token=>!COMMONS_STOPWORDS.has(token)).slice(0,4);
+  const plans=[],addPlan=values=>{const plan=[...new Set(values.filter(Boolean))];if(plan.length)plans.push(plan);};
+  if(place)for(const event of events.slice(0,4))addPlan([event,place]);
+  if(events.length>1)addPlan(events.slice(0,2));
+  if(place&&concepts.length)addPlan([concepts[0],place]);
+  if(events.length&&concepts.length)addPlan([events[0],concepts[0]]);
+  if(events.length)addPlan([events[0]]);
+  if(place&&identity.length)addPlan([place,identity[0]]);
+  if(identity.length>=2)addPlan(identity.slice(0,2));
   const uniquePlans=[];
-  for(const plan of plans) {
-    const normalized=[...new Set(plan)].filter(Boolean);
-    const key=normalized.join(" ");
-    if(normalized.length&& !uniquePlans.some(item=>item.join(" ")===key)) uniquePlans.push(normalized);
-  }
-  if(!uniquePlans.length) return null;
+  for(const plan of plans){const normalized=[...new Set(plan)].filter(Boolean),key=normalized.join(" ");if(normalized.length&&!uniquePlans.some(item=>item.join(" ")===key))uniquePlans.push(normalized);}
+  if(!uniquePlans.length)return null;
   const uniquePages=new Map();
-  try {
-    for(const plan of uniquePlans.slice(0,3)) {
-      const queryText="filetype:bitmap "+plan.join(" ");
-      const url=COMMONS_API+"?action=query&generator=search&gsrsearch="+encodeURIComponent(queryText)+"&gsrnamespace=6&gsrlimit=16&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1280&cllimit=12&format=json&formatversion=2";
-      const response=await fetch(url,{headers:{"user-agent":"RBNAgency/2.4 (news photo licensing and attribution)","accept":"application/json"},signal:AbortSignal.timeout(12000)});
-      if(!response.ok) throw new Error("Wikimedia Commons HTTP "+response.status);
-      const data=await response.json();
-      const pages=Array.isArray(data?.query?.pages)?data.query.pages:[];
-      for(const page of pages) uniquePages.set(page.pageid||page.title,page);
-      if(uniquePages.size>=40) break;
-    }
+  try{
+    const searches=await Promise.all(uniquePlans.slice(0,5).map(async plan=>{
+      const queryText=plan.join(" "),url=COMMONS_API+"?action=query&generator=search&gsrsearch="+encodeURIComponent(queryText)+"&gsrnamespace=6&gsrlimit=22&prop=imageinfo%7Ccategories%7Cinfo&inprop=url&iiprop=url%7Cextmetadata%7Csize%7Cmime&iiurlwidth=1280&cllimit=12&format=json&formatversion=2";
+      const response=await fetch(url,{headers:{"user-agent":"RBNAgency/2.5 (news photo licensing and attribution)","accept":"application/json"},signal:AbortSignal.timeout(9000)});
+      if(!response.ok)throw new Error("Wikimedia Commons HTTP "+response.status);
+      const data=await response.json();return {pages:Array.isArray(data?.query?.pages)?data.query.pages:[]};
+    }));
+    for(const result of searches)for(const page of result.pages)uniquePages.set(page.pageid||page.title,page);
     const candidates=[];
-    for(const page of uniquePages.values()) {
-      const info=page?.imageinfo?.[0];
-      if(!info) continue;
-      const mime=String(info.mime||"").toLowerCase();
-      if(!["image/jpeg","image/png"].includes(mime)) continue;
-      if(Number(info.width||0)<640||Number(info.height||0)<360) continue;
-      const metadata=info.extmetadata||{};
-      const license=commonsAllowedLicense(metadata);
-      if(!license) continue;
-      const author=commonsField(metadata,"Artist")||commonsField(metadata,"Credit");
-      if(license.requiresAttribution&&!author) continue;
-      const description=commonsField(metadata,"ImageDescription");
-      const searchable=String(page.title||"")+" "+description;
-      if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(searchable)) continue;
-      let imageUrl=String(info.thumburl||info.url||"");
-      let parsedUrl;
-      try{parsedUrl=new URL(imageUrl);}catch{continue;}
-      if(parsedUrl.protocol!=="https:"||parsedUrl.hostname!=="upload.wikimedia.org") continue;
-      const scored=imageCandidateScore(post,page,metadata);
-      if(!scored) continue;
-      const captureDate=commonsCaptureDate(metadata);
-      const pageUrl=String(page.fullurl||page.canonicalurl||("https://commons.wikimedia.org/wiki/"+encodeURIComponent(String(page.title||"").replace(/ /g,"_"))));
+    for(const page of uniquePages.values()){
+      const info=page?.imageinfo?.[0];if(!info)continue;
+      if(!["image/jpeg","image/png"].includes(String(info.mime||"").toLowerCase()))continue;
+      if(Number(info.width||0)<600||Number(info.height||0)<340)continue;
+      const metadata=info.extmetadata||{},license=commonsAllowedLicense(metadata);if(!license)continue;
+      const author=commonsField(metadata,"Artist")||commonsField(metadata,"Credit");if(license.requiresAttribution&&!author)continue;
+      const description=commonsField(metadata,"ImageDescription"),searchable=String(page.title||"")+" "+description;
+      if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(searchable))continue;
+      const imageUrl=String(info.thumburl||info.url||"");let parsedUrl;try{parsedUrl=new URL(imageUrl);}catch{continue;}
+      if(parsedUrl.protocol!=="https:"||parsedUrl.hostname!=="upload.wikimedia.org")continue;
+      const scored=imageCandidateScore(post,page,metadata);if(!scored)continue;
+      const captureDate=commonsCaptureDate(metadata),pageUrl=String(page.fullurl||page.canonicalurl||("https://commons.wikimedia.org/wiki/"+encodeURIComponent(String(page.title||"").replace(/ /g,"_"))));
       candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score:scored.score,title:scored.title});
     }
-    candidates.sort((a,b)=>b.score-a.score);
-    const selected=candidates[0]||null;
-    if(selected) log("wikimedia_photo_selected",{postId:Number(post.id),title:selected.title,score:selected.score,license:selected.license,captureDate:selected.captureDate,queries:uniquePlans.map(x=>x.join(" "))});
+    candidates.sort((a,b)=>b.score-a.score);const selected=candidates[0]||null;
+    if(selected)log("wikimedia_photo_selected",{postId:Number(post.id),title:selected.title,score:selected.score,license:selected.license,captureDate:selected.captureDate,queries:uniquePlans.map(x=>x.join(" "))});
     else log("wikimedia_photo_not_found",{postId:Number(post.id),queries:uniquePlans.map(x=>x.join(" ")),candidateCount:uniquePages.size});
     return selected;
-  } catch(error) {
-    log("wikimedia_photo_search_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180)});
-    return null;
-  }
+  }catch(error){log("wikimedia_photo_search_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,180),queries:uniquePlans.map(x=>x.join(" "))});return null;}
 }
+
 function commonsPhotoCaption(post,photo,urgent=false) {
   const date=photo.captureDate?" · дата съёмки: "+htmlEscape(photo.captureDate):"";
   const label=photo.captureDate&&post.posted_at&&new Date(photo.captureDate).getTime()<new Date(post.posted_at).getTime()?"Архивное фото":"Фото-иллюстрация";
@@ -1001,6 +1136,15 @@ function commonsPhotoCaption(post,photo,urgent=false) {
   return formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+label+"</i>: "+author+" · "+sourceLink+" · "+licenseLink+date;
 }
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
+  if(post.video_url) {
+    try {
+      await sendTelegramVideo(botToken,targetChannel,post.video_url,formatPhotoCaption(post,urgent),post.url||"https://t.me");
+      log("source_video_published",{source:post.source,postId:Number(post.id)});
+      return true;
+    } catch(error) {
+      log("source_video_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});
+    }
+  }
   if(post.media_url) {
     try {
       await sendTelegramPhoto(botToken,targetChannel,post.media_url,formatPhotoCaption(post,urgent));
@@ -1041,7 +1185,8 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   return true;
 }
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
-  const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
+  await pruneRecentDuplicates();
+  const pending=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,headline,summary,why_it_matters,certainty,corroborating_sources,claims,uncertainties FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 5");
   let sent=0;
   for (const post of pending) {
     await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
@@ -1073,7 +1218,7 @@ async function publishDigestIfDue(config,credentials) {
   const key="last_digest_at",last=await getRuntime(key),now=Date.now();
   const intervalMinutes=Number(config.digest_interval_minutes || (Number(config.digest_interval_hours||4)*60));
   if (last&&now-new Date(last).getTime()<intervalMinutes*60000) return 0;
-  const posts=await query("SELECT id,source,source_title,text,url,media_url,posted_at,headline,summary,why_it_matters,certainty,corroborating_sources FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 8");
+  const posts=await query("SELECT id,source,source_title,text,url,media_url,video_url,posted_at,headline,summary,why_it_matters,certainty,corroborating_sources FROM public.news_posts WHERE status='queued' ORDER BY importance DESC,posted_at ASC LIMIT 8");
   if (!posts.length) return 0;
   let sent=0;
   for (const post of posts) {
@@ -1180,6 +1325,7 @@ async function runDailyDigest() {
 }
 
 async function scheduleQueuedPosts() {
+  await pruneRecentDuplicates();
   const rows=await query(`
     WITH base AS (
       SELECT GREATEST(now()+interval '2 minutes',
@@ -1198,6 +1344,7 @@ async function scheduleQueuedPosts() {
   return rows.length;
 }
 async function runPublicationTick() {
+  await pruneRecentDuplicates();
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
   const claimed=await query(`
@@ -1209,7 +1356,7 @@ async function runPublicationTick() {
     )
     UPDATE public.news_posts p SET status='publishing'
     FROM candidate c WHERE p.id=c.id
-    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
+    RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.headline,p.summary,p.why_it_matters,p.certainty,p.corroborating_sources
   `);
   if(!claimed.length) return {published:0,waiting:true};
   const post=claimed[0];
