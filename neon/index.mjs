@@ -174,7 +174,7 @@ async function openRouterChat(apiKey,model,messages,maxTokens=2400) {
   const response=await fetch("https://openrouter.ai/api/v1/chat/completions",{
     method:"POST",
     headers:{"authorization":"Bearer "+apiKey,"content-type":"application/json","http-referer":"https://rbn-agency.neon.tech","x-title":APP_NAME},
-    body:JSON.stringify({model:model||DEFAULT_MODEL,messages,temperature:0.15,max_tokens:maxTokens}),
+    body:JSON.stringify({model:model||DEFAULT_MODEL,messages,temperature:0.15,max_tokens:maxTokens,reasoning:{effort:"none"}}),
     signal:AbortSignal.timeout(90000),
   });
   const body=await response.text();
