@@ -959,14 +959,26 @@ async function sendTelegramPhoto(botToken,chatId,photo,caption) {
   let parsed;
   try{parsed=new URL(String(photo||""));}catch{throw new Error("Invalid photo URL");}
   if(!isSafePublicHttpsImageUrl(parsed.toString())) throw new Error("Photo URL must be a public HTTPS image URL");
-  const response=await fetch(parsed.toString(),{
-    headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.6; source image fetch)","accept":"image/jpeg,image/png,image/*;q=0.9,*/*;q=0.5"},
-    redirect:"follow",
-    signal:AbortSignal.timeout(25000)
-  });
+  let currentUrl=parsed.toString(),response=null;
+  for(let hop=0;hop<4;hop++) {
+    response=await fetch(currentUrl,{
+      headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/2.6; source image fetch)","accept":"image/jpeg,image/png,image/*;q=0.9,*/*;q=0.5"},
+      redirect:"manual",
+      signal:AbortSignal.timeout(25000)
+    });
+    if(response.status>=300&&response.status<400) {
+      const location=response.headers.get("location");
+      if(!location) throw new Error("Photo redirect has no Location header");
+      const next=new URL(location,currentUrl).toString();
+      if(!isSafePublicHttpsImageUrl(next)) throw new Error("Photo redirected to an unsafe or non-public host");
+      currentUrl=next;
+      continue;
+    }
+    break;
+  }
+  if(!response||response.status>=300&&response.status<400) throw new Error("Photo exceeded the redirect limit");
   if(!response.ok) throw new Error("Source image download HTTP "+response.status);
-  const finalUrl=new URL(response.url||parsed.toString());
-  if(!isSafePublicHttpsImageUrl(finalUrl.toString())) throw new Error("Photo redirected to an unsafe or non-public host");
+  const finalUrl=new URL(currentUrl);
   const declared=String(response.headers.get("content-type")||"").toLowerCase();
   const bytes=new Uint8Array(await response.arrayBuffer());
   if(bytes.byteLength>10*1024*1024) throw new Error("Source photo is larger than Telegram's 10 MB photo limit");
