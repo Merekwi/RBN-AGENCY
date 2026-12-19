@@ -193,7 +193,13 @@ function safeArticleImageUrl(candidate,articleUrl) {
     const riaCdn=(sourceHost==="ria.ru"||sourceHost.endsWith(".ria.ru"))&&(host==="ria.ru"||host.endsWith(".ria.ru"));
     const telegramCdn=host==="telesco.pe"||host.endsWith(".telesco.pe");
     if(!sameHost&&!riaCdn&&!telegramCdn) return null;
-    if(/(?:logo|avatar|favicon|sprite|pixel|tracking)/i.test(parsed.pathname)) return null;
+    const path=parsed.pathname.toLowerCase();
+    if(/(?:logo|avatar|favicon|sprite|pixel|tracking)/i.test(path)) return null;
+    if(/\\.(?:html?|php|aspx?)$/i.test(path)) return null;
+    const imageExtension=/\\.(?:jpe?g|png|webp|avif|gif|tiff?)$/i.test(path);
+    const imageDirectory=/\\/(?:images?|uploads?|media|photos?)\\//i.test(path);
+    const imageHost=/(?:^|[.-])(?:img|image|cdn)(?:[.-]|$)/i.test(host);
+    if(!imageExtension&&!(imageDirectory&&imageHost)) return null;
     parsed.hash="";
     return parsed.toString();
   } catch { return null; }
