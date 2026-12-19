@@ -651,7 +651,7 @@ function formatNews(post,urgent=false) {
   const evidence=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   const link=htmlEscape(post.url||"");
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-  const summary=htmlEscape(String(post.summary||post.text||"").slice(0,720));
+    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
   const why=String(post.why_it_matters||"").trim();
   return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
     "\n\n<b>"+headline+"</b>"+
@@ -664,7 +664,7 @@ function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const link=htmlEscape(post.url||"");
   const headline=htmlEscape(String(post.headline||"Новость").slice(0,180));
-  const summary=htmlEscape(String(post.summary||post.text||"").slice(0,420));
+    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
   const check=Number(post.corroborating_sources)>1?"несколько отслеживаемых каналов":"один источник";
   return (urgent?"🚨 <b>RBN · СРОЧНО</b>":"📰 <b>RBN | НОВОСТИ</b>")+
     "\n\n<b>"+headline+"</b>\n\n"+summary+
@@ -1103,7 +1103,7 @@ function formatDailyRoundup(posts,dateKey) {
   for(let i=0;i<posts.length;i++) {
     const post=posts[i];
     const headline=htmlEscape(String(post.headline||"Новость").slice(0,150));
-    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\\s+/g," ").trim().slice(0,260));
+    const summary=htmlEscape(String(post.summary||post.text||"").replace(/\s+/g," ").trim().slice(0,260));
     lines.push("");
     lines.push("<b>"+(i+1)+". "+headline+"</b>");
     if(summary) lines.push(summary);
@@ -1111,7 +1111,7 @@ function formatDailyRoundup(posts,dateKey) {
   }
   lines.push("");
   lines.push("<i>Редакционная сводка по публикациям отслеживаемых источников. Заявления сторон обозначены как заявления; наличие нескольких публикаций само по себе не означает независимое подтверждение.</i>");
-  return lines.join("\\n").slice(0,3900);
+  return lines.join("\n").slice(0,3900);
 }
 async function runDailyDigest() {
   const now=new Date(),local=amsterdamParts(now);
