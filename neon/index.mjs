@@ -179,8 +179,25 @@ async function openRouterChat(apiKey,model,messages,maxTokens=2400) {
   });
   const body=await response.text();
   if (!response.ok) throw new Error("OpenRouter HTTP "+response.status+": "+body.slice(0,300));
-  const parsed=JSON.parse(body),content=parsed?.choices?.[0]?.message?.content;
-  if (!content) throw new Error("OpenRouter empty completion");
+  const parsed=JSON.parse(body);
+  const choice=parsed?.choices?.[0] || {};
+  const message=choice.message || {};
+  let content=message.content;
+  if (Array.isArray(content)) content=content.map((part)=>typeof part==="string"?part:(part?.text || part?.content || "")).join("\\n");
+  if (typeof content!=="string" || !content.trim()) {
+    const details={
+      responseId:parsed?.id || null,
+      model:parsed?.model || null,
+      provider:parsed?.provider || null,
+      error:parsed?.error ? {code:parsed.error.code || null,message:String(parsed.error.message || "").slice(0,200)} : null,
+      choiceError:choice?.error ? {code:choice.error.code || null,message:String(choice.error.message || "").slice(0,200)} : null,
+      finishReason:choice?.finish_reason || null,
+      messageKeys:Object.keys(message),
+      reasoningLength:typeof message.reasoning==="string" ? message.reasoning.length : 0,
+      usage:parsed?.usage || null
+    };
+    throw new Error("OpenRouter empty completion: "+JSON.stringify(details));
+  }
   return content;
 }
 function extractJson(content) {
@@ -349,7 +366,7 @@ async function diagnostic() {
     catch(error){report.telegramError=String(error.message||error).slice(0,180);}
   }
   if (credentials.openRouterKey) {
-    try {const content=await openRouterChat(credentials.openRouterKey,row.public_config?.model||DEFAULT_MODEL,[{role:"user",content:"Ответь одним словом: OK"}],10);report.openrouter=Boolean(content);}
+    try {const content=await openRouterChat(credentials.openRouterKey,row.public_config?.model||DEFAULT_MODEL,[{role:"user",content:"Ответь ровно одним словом: OK"}],128);report.openrouter=Boolean(content);}
     catch(error){report.openrouterError=String(error.message||error).slice(0,240);}
   }
   for (const source of (Array.isArray(row.public_config?.sources)?row.public_config.sources:[])) {
