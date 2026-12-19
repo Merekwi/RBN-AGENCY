@@ -744,8 +744,12 @@ function normalizeNewsTopic(value,headline="",summary="") {
   if(/сокращ.{0,24}рабоч.{0,12}дн|рабоч.{0,12}дн.{0,24}сокращ|шестидневн.{0,12}недел|выходн.{0,12}дн|рабоч.{0,12}недел/.test(content)) return "Общество";
   if(/спорт|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол|матч.{0,18}(?:чемпионат|турнир)|чемпионат.{0,18}(?:мира|россии|европы)/.test(content)) return "Спорт";
   if(/пожар|fire|авари[яи]|accident|incident|происшеств|дтп|взрыв|эвакуац|rescue|спасател|криминал/.test(content)) return "Происшествия";
-  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним|налог|ндфл|акци|доход.{0,14}(?:евро|рубл|доллар)/.test(content)) return "Экономика и бизнес";
-  if(/наук|science|технолог|technolog|исследован|искусственн.{0,8}интеллект|\bai\b|космос|astronomy|уязвимост.{0,20}(?:программ|приложен|систем)|кибератак|хакер/.test(content)) return "Наука и технологии";
+  if(/искусственн.{0,8}интеллект|\bии\b|\bai\b|openai|anthropic|deepmind|нейросет|машинн.{0,10}обучен|кибератак|хакер|уязвимост.{0,20}(?:программ|приложен|систем)/.test(content)) return "Наука и технологии";
+  if(/протест|митинг|демонстрац|забастов|protest|demonstration|rally/.test(content)) {
+    return /правительств|премьер|министр|парламент|президент|выбор|government|prime minister|parliament|election/.test(content)?"Политика":"Общество";
+  }
+  if(/наук|science|технолог|technolog|исследован|космос|astronomy/.test(content)) return "Наука и технологии";
+  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним|налог|ндфл|биржев.{0,10}акци|акци.{0,18}(?:компан|эмитент|котиров|инвест|стоим|рост|паден)|доход.{0,14}(?:евро|рубл|доллар)/.test(content)) return "Экономика и бизнес";
   if(/культур|culture|music|музык|кино|film|театр|искусств|литератур/.test(content)) return "Культура";
   if(/образован|education|школ|университет|студент|экзамен|егэ/.test(content)) return "Образование";
   if(/здоров|health|медицин|hospital|врач|лекарств|болезн|заболеван/.test(content)) return "Здоровье";
@@ -774,7 +778,7 @@ function analysisPrompt(posts) {
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
     "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Сохраняй написание имён, официальных названий, брендов и общепринятых аббревиатур, но весь остальной текст должен быть русским. Не добавляй и не меняй факты.",
     "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean). Не пропускай id.",
-    "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов.",
+    "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов. headline и summary обязательны для каждой публикуемой новости: не оставляй их пустыми и не используй заглушки «Новостное сообщение» или «Без заголовка». Если из источника нельзя составить конкретный заголовок и содержательную сводку, выставь should_publish=false и is_news=false.",
     "ДЛИНА: summary — обычно одно короткое предложение на 110-220 символов, максимум 280. Для сложного события допустимы два предложения, но не ради объёма. Сразу сообщай суть и 1-2 важные детали. Убирай предысторию, повторы заголовка и общие фразы. why_it_matters — необязательная дополнительная мысль до 95 символов; оставляй пустым, если она ничего нового не добавляет.",
     "САМОЕ ВАЖНОЕ: заголовок не является содержанием новости. summary обязан раскрыть сам факт и ответить на главный вопрос заголовка. Если заголовок спрашивает «сохранится ли», «что произошло», «почему» или «когда», в summary дай конкретный ответ из текста сообщения: прогноз, решение, результат, цифры, сроки, место, участников или последствия — если они есть в источнике. Не пиши «синоптик рассказал/прокомментировал», когда в источнике есть сам прогноз.",
     "ПРОВЕРКА ПОЛНОТЫ: summary не должен повторять заголовок другими словами. Он должен добавлять минимум две конкретные детали из исходного текста. Если исходник содержит только заголовок или не даёт ответа на главный вопрос, не додумывай: выставь should_publish=false и is_news=false, чтобы не публиковать пустую карточку. Не заполняй пробелы общими фразами.",
@@ -922,6 +926,34 @@ async function pruneRecentDuplicates() {
   return {checked:rows.length,skipped};
 }
 
+function deriveSourceEditorialFallback(post) {
+  const raw=String(post?.text||"").replace(/\r/g,"").trim();
+  const lines=raw.split("\n").map(line=>stripHtml(line).replace(/\s+/g," ").trim()).filter(Boolean);
+  const titleIndex=lines.findIndex(line=>{
+    const clean=line.replace(/^[^\p{L}\p{N}]+/u,"").trim();
+    return clean.length>=18&&!/^https?:\/\//i.test(clean);
+  });
+  const titleRaw=titleIndex>=0?lines[titleIndex]:lines[0]||"";
+  const headline=titleRaw.replace(/^[^\p{L}\p{N}]+/u,"").replace(/\s+/g," ").trim().slice(0,180);
+  const remainder=lines.filter((line,index)=>index!==titleIndex).join(" ").trim();
+  const cleanedRemainder=remainder.startsWith(headline)?remainder.slice(headline.length).trim():remainder;
+  const summary=cleanedRemainder.length>=65?cleanedRemainder:raw.replace(titleRaw,"").replace(/\s+/g," ").trim();
+  return {headline,summary:summary.slice(0,560)};
+}
+function removeRepeatedLeadHeadline(summary,headline) {
+  let value=String(summary||"").trim();
+  const title=String(headline||"").trim();
+  if(!value||!title) return value;
+  const first=value.slice(0,title.length);
+  if(first.toLocaleLowerCase("ru-RU")===title.toLocaleLowerCase("ru-RU")) {
+    value=value.slice(title.length).replace(/^\s*[:;,.—–-]*\s*/,"").trim();
+  }
+  return value;
+}
+function isPlaceholderEditorialHeadline(value) {
+  const text=String(value||"").replace(/\s+/g," ").trim();
+  return text.length<18||/^(?:новостное сообщение|новость|без заголовка|news update|untitled|headline)$/i.test(text);
+}
 async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=null) {
   const quota=await getQuota(provider);
   const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
@@ -1003,17 +1035,26 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const languageRejected=isNonRussianEditorialItem(item);
     const isNews=item.is_news===true&&item.should_publish!==false&&!languageRejected;
     const regions=Array.isArray(item.regions)?item.regions.map(String).slice(0,8).join(", "):"";
-    const sourceHeadline=String(post.text||"").split(/\r?\n/)[0].trim();
-    const headlineEcho=repeatsSourceHeadline(sourceHeadline,String(item.summary||""));
+    const sourceFallback=deriveSourceEditorialFallback(post);
+    const modelHeadline=String(item.headline||"").trim();
+    const headlineFallback=isPlaceholderEditorialHeadline(modelHeadline);
+    const editorialHeadline=(headlineFallback?sourceFallback.headline:modelHeadline).slice(0,400);
+    const modelSummary=removeRepeatedLeadHeadline(item.summary,sourceFallback.headline);
+    const summaryFallback=!modelSummary||modelSummary.length<80;
+    const editorialSummary=(summaryFallback?sourceFallback.summary:modelSummary).slice(0,560);
+    const headlineMissing=isPlaceholderEditorialHeadline(editorialHeadline);
+    const summaryWeak=editorialSummary.length<80;
+    const headlineEcho=repeatsSourceHeadline(sourceFallback.headline,editorialSummary);
     const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
-    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected;
+    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
-    if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,summaryLength:String(item.summary||"").length});
+    if(headlineFallback||summaryFallback) log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
+    if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,summaryLength:editorialSummary.length});
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
-    const fields={topic:normalizeNewsTopic(item.topic,item.headline,item.summary||post.text),headline:String(item.headline||"Новостное сообщение").slice(0,400),
-      summary:String(item.summary||post.text).slice(0,560),why:String(item.why_it_matters||"").slice(0,220),
+    const fields={topic:normalizeNewsTopic(item.topic,editorialHeadline,editorialSummary),headline:editorialHeadline,
+      summary:editorialSummary,why:String(item.why_it_matters||"").slice(0,220),
       claims:String(item.claims||"").slice(0,1200),uncertainties:String(item.uncertainties||"").slice(0,1200),
       count:Math.max(1,Number(item.corroborating_sources)||1)};
     if (item.duplicate_of) {
