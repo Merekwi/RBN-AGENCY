@@ -2192,10 +2192,18 @@ async function handle(request) {
       log("trigger_delivery_rejected",{headerPresent:true,bodyMatches:Boolean(envelope && envelope.invocation_id===neonInvocationId),triggerType:envelope?.trigger?.type || null});
       return json({ok:false,error:"Invalid Neon trigger delivery"},401);
     }
-    log("trigger_delivery_verified",{triggerId:envelope.trigger?.id || null,triggerName:envelope.trigger?.name || null,scheduledAt:envelope.data?.scheduled_at || null});
+    const triggerName=String(envelope.trigger?.name||"");
+    const scheduledAtValue=String(envelope.data?.scheduled_at||"");
+    const scheduledAtMs=Date.parse(scheduledAtValue);
+    log("trigger_delivery_verified",{triggerId:envelope.trigger?.id || null,triggerName,scheduledAt:scheduledAtValue||null});
+    const minuteWorkerNames=["news-ai-worker-1m","news-ai-worker-5m","news-publisher-1m","news-collector-1m"];
+    const triggerAgeMs=Number.isFinite(scheduledAtMs)?Date.now()-scheduledAtMs:0;
+    if(minuteWorkerNames.includes(triggerName)&&triggerAgeMs>90_000) {
+      log("stale_scheduled_trigger_skipped",{triggerName,scheduledAt:scheduledAtValue,ageSeconds:Math.round(triggerAgeMs/1000)});
+      return json({ok:true,invocationId:neonInvocationId,skipped:"stale_scheduled_trigger",ageSeconds:Math.round(triggerAgeMs/1000)});
+    }
     try {
       const token=await internalRouteToken();
-      const triggerName=String(envelope.trigger?.name||"");
       const result=triggerName==="news-daily-digest-test-pin"
         ? await runPinnedTest()
         : triggerName.startsWith("news-daily-digest-22-")
