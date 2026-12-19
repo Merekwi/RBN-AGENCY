@@ -207,7 +207,9 @@ function parseTelegramPosts(username, html) {
     if (text.length<20) continue;
     const dm = block.match(/<time\b[^>]*datetime="([^"]+)"/i);
     const date = dm ? new Date(dm[1]) : new Date();
-    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block),video_url:extractTelegramVideo(block),telegraph_url:extractTelegraphArticleUrl(block)});
+    const telegraphUrl=extractTelegraphArticleUrl(block);
+    if(telegraphUrl) log("telegraph_article_link_detected",{source:username,messageId:id,articleUrl:telegraphUrl});
+    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block),video_url:extractTelegramVideo(block),telegraph_url:telegraphUrl});
   }
   return posts.sort((a,b)=>a.message_id-b.message_id);
 }
