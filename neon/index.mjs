@@ -2844,7 +2844,7 @@ async function runPublicationTick() {
       return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,recoveredFromReceipt:true};
     }
     const retryMinutes=error.code==="NEWS_IMAGE_UNAVAILABLE"?(Number(error.retryMinutes)||5):1;
-    await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+make_interval(mins=>$2::double precision) WHERE id=$1 AND status='publishing'",[post.id,retryMinutes]);
+    await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+make_interval(secs=>$2::double precision*60) WHERE id=$1 AND status='publishing'",[post.id,retryMinutes]);
     if(error.code==="NEWS_IMAGE_UNAVAILABLE") {
       log("scheduled_article_waiting_for_image",{postId:Number(post.id),retryMinutes,requeued:1});
       return {published:0,urgentPublished:0,scheduledAssigned,waiting:"image_retry",retryMinutes,dueCount};
