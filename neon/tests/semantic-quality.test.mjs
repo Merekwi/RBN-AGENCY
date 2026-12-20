@@ -163,7 +163,7 @@ test("presidential statements do not trigger generic polling-station image searc
     regions: ["Куба"]
   });
   assert.deepEqual([...imageGeoCountrySet("Остров Кубы")], ["cuba"], "country detection returned: " + JSON.stringify([...imageGeoCountrySet("Остров Кубы")]));
-  assert.ok(spec.queries.some(query => /government building cuba/i.test(query)));
+  assert.ok(spec.queries.some(query => /government building cuba/i.test(query)), JSON.stringify({geo:[...imageGeoCountrySet("Остров Кубы")],queries:spec.queries,terms:spec.terms}));
   assert.equal(spec.queries.some(query => /polling station|election voting/i.test(query)), false);
 });
 
