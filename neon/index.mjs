@@ -738,7 +738,7 @@ function extractJson(content) {
   }
   throw new Error("AI response did not contain a valid JSON object or array");
 }
-function normalizeAiResult(content,posts) {
+function normalizeAiResult(content,posts,allowPartial=false) {
   const parsed=extractJson(content);
   let items=Array.isArray(parsed)?parsed:null;
   if(!items&&parsed&&typeof parsed==="object") {
@@ -756,24 +756,40 @@ function normalizeAiResult(content,posts) {
     if(!items&&(parsed.headline||parsed.title||parsed.summary||parsed.description||parsed.is_news!==undefined)) items=[parsed];
   }
   if(!items) throw new Error("AI response has no recognized article array; keys: "+Object.keys(parsed||{}).slice(0,12).join(", "));
-  if(items.length!==posts.length) {
+  const postById=new Map(posts.map(post=>[Number(post.id),post]));
+  let normalized=[];
+  if(items.length===posts.length) {
+    normalized=items.map((item,index)=>{
+      const value=item&&typeof item==="object"?{...item}:{};
+      const numericId=Number(value.id??value.post_id??value.news_id);
+      value.id=Number.isFinite(numericId)&&postById.has(numericId)?numericId:Number(posts[index].id);
+      return value;
+    });
+  } else if(allowPartial) {
+    const returned=new Map();
+    for(const item of items) {
+      if(!item||typeof item!=="object")continue;
+      const numericId=Number(item.id??item.post_id??item.news_id);
+      if(!Number.isFinite(numericId)||!postById.has(numericId)||returned.has(numericId))continue;
+      returned.set(numericId,{...item,id:numericId});
+    }
+    normalized=[...returned.values()];
+  } else {
     const returnedIds=new Set(items.map(item=>Number(item?.id??item?.post_id??item?.news_id)).filter(Number.isFinite));
     const missingIds=posts.filter(post=>!returnedIds.has(Number(post.id))).map(post=>Number(post.id));
     throw new Error("AI response item count mismatch: expected "+posts.length+", got "+items.length+"; missing ids: "+missingIds.join(", "));
   }
-  const normalized=items.map((item,index)=>{
-    const value=item&&typeof item==="object"?{...item}:{};
-    const numericId=Number(value.id??value.post_id??value.news_id);
-    value.id=Number.isFinite(numericId)&&posts.some(post=>Number(post.id)===numericId)
-      ? numericId : Number(posts[index].id);
-    return value;
-  });
   const ids=normalized.map(item=>Number(item.id));
-  if(new Set(ids).size!==posts.length||posts.some(post=>!ids.includes(Number(post.id)))) {
+  if(!normalized.length)throw new Error("AI response did not contain a usable result for any input article");
+  if(new Set(ids).size!==ids.length||ids.some(id=>!postById.has(id)))
     throw new Error("AI response ids could not be mapped one-to-one to input articles");
-  }
-  return {...(Array.isArray(parsed)?{}:parsed),items:normalized};
+  const missingIds=posts.filter(post=>!ids.includes(Number(post.id))).map(post=>Number(post.id));
+  if(missingIds.length&&!allowPartial)
+    throw new Error("AI response item count mismatch: expected "+posts.length+", got "+items.length+"; missing ids: "+missingIds.join(", "));
+  return {...(Array.isArray(parsed)?{}:parsed),items:normalized,missingIds};
 }
+
+function normalizeImageSearchQueries
 function normalizeImageSearchQueries(value) {
   const raw=Array.isArray(value)?value:(typeof value==="string"?value.split(/[\n;|]+/):[]);
   const output=[];
@@ -1224,7 +1240,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     : await openRouterChat(apiKey,model,messages,9000);
   let result;
   try {
-    result=normalizeAiResult(content,safePosts);
+    result=normalizeAiResult(content,safePosts,true);
   } catch(parseError) {
     if(provider!=="kyrune") throw parseError;
     const retryQuota=await getQuota(quotaProvider);
@@ -1236,8 +1252,34 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь его. Верни только один валидный JSON-объект с единственным верхнеуровневым ключом items и массивом объектов. Для каждого входного id верни ровно один объект со всеми полями схемы: id, is_news, importance, urgency, topic, regions, headline, summary, why_it_matters, certainty, claims, uncertainties, corroborating_sources, duplicate_of, should_publish, event_title, event_type, event_action, event_place, event_date, event_entities (people, organizations, locations, objects), event_confidence, classification_confidence, editorial_confidence, source_type, claim_status, source_attribution, is_test_content. event_title, event_type, event_action, source_type, claim_status и source_attribution обязательны, если публикация остаётся should_publish=true. Не пропускай id. Только JSON, без Markdown, пояснений и текста до или после него."}
     ];
     const retryContent=await kyrunePoolChat(retryMessages,model);
-    result=normalizeAiResult(retryContent,safePosts);
+    result=normalizeAiResult(retryContent,safePosts,true);
     log("kyrune_output_retry_succeeded",{responseLength:String(retryContent||"").length,itemCount:result.items.length});
+  }
+  let missingPosts=safePosts.filter(post=>!result.items.some(item=>Number(item.id)===Number(post.id)));
+  if(missingPosts.length) {
+    const retryQuota=await getQuota(quotaProvider);
+    if(retryQuota.used<providerLimit) {
+      try {
+        await setQuota(retryQuota.key,retryQuota.used+1);
+        await setRuntime("last_ai_request_at",new Date().toISOString());
+        const repairMessages=[
+          {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
+          {role:"user",content:analysisPrompt(missingPosts)+"\n\nПРЕДЫДУЩИЙ ОТВЕТ ПРОПУСТИЛ ЧАСТЬ МАТЕРИАЛОВ. Обработай ТОЛЬКО перечисленные выше id. Для каждого id верни ровно один полноценный объект в items. Не повторяй уже обработанные id. Не пропускай ни одного id. Верни только JSON."}
+        ];
+        const retryContent=provider==="kyrune"
+          ? await kyrunePoolChat(repairMessages,model)
+          : await openRouterChat(apiKey,model,repairMessages,6000);
+        const repaired=normalizeAiResult(retryContent,missingPosts,true);
+        const existingIds=new Set(result.items.map(item=>Number(item.id)));
+        result={...result,items:[...result.items,...repaired.items.filter(item=>!existingIds.has(Number(item.id)))]};
+        missingPosts=safePosts.filter(post=>!result.items.some(item=>Number(item.id)===Number(post.id)));
+        log("ai_partial_batch_repaired",{provider,model,repaired:repaired.items.length,stillMissing:missingPosts.map(post=>Number(post.id))});
+      } catch(repairError) {
+        log("ai_partial_batch_repair_failed",{provider,model,missingIds:missingPosts.map(post=>Number(post.id)),error:String(repairError.message||repairError).slice(0,220)});
+      }
+    } else {
+      log("ai_partial_batch_repair_skipped_quota",{provider,model,missingIds:missingPosts.map(post=>Number(post.id)),used:retryQuota.used,limit:providerLimit});
+    }
   }
   const languageIssues=result.items.filter(isNonRussianEditorialItem);
   if(languageIssues.length) {
@@ -1253,7 +1295,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
         const correctedContent=provider==="kyrune"
           ? await kyrunePoolChat(correctionMessages,model)
           : await openRouterChat(apiKey,model,correctionMessages,9000);
-        const correctedResult=normalizeAiResult(correctedContent,safePosts);
+        const correctedResult=normalizeAiResult(correctedContent,safePosts,true);
         const correctedById=new Map(correctedResult.items.map(item=>[Number(item.id),item]));
         result={...result,items:result.items.map(item=>{
           const corrected=correctedById.get(Number(item.id));
@@ -3168,7 +3210,7 @@ async function runAiBacklogTick() {
     }
     const now=Date.now(),dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
     const allowedByNow=Math.min(DAILY_AI_LIMIT,Math.floor((now-dayStart)/86400000*DAILY_AI_LIMIT)+1);
-    const backlogOverride=remainingBefore>=7||oldestBefore>=5*60;
+    const backlogOverride=remainingBefore>=3||oldestBefore>=2*60;
     if(totalQuota>=allowedByNow&&!backlogOverride) {
       const nextEligibleAt=new Date(dayStart+(totalQuota/DAILY_AI_LIMIT)*86400000).toISOString();
       log("ai_combined_quota_pacing_wait",{used:totalQuota,allowedByNow,remaining:remainingBefore,nextEligibleAt});
@@ -3566,5 +3608,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
-export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, imageGeoCountrySet, imageHasGeographicConflict, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
+export { normalizeAiResult, normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, imageGeoCountrySet, imageHasGeographicConflict, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
