@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  normalizeAiResult,
+  parseRssFeed,
+  rssSourceDescriptor,
   normalizeImageSearchQueries,
   topicImageFallbackSpec,
   buildExpandedImageQueries,
@@ -14,6 +17,62 @@ import {
   imageGeoCountrySet,
   appendPhotoCredit
 } from "../index.mjs";
+
+test("incomplete AI batches preserve identified articles and report missing IDs", () => {
+  const posts = [{id: 101, text: "one"}, {id: 102, text: "two"}, {id: 103, text: "three"}];
+  const content = JSON.stringify({
+    items: [
+      {id: 101, headline: "Первая новость"},
+      {id: 103, headline: "Третья новость"}
+    ]
+  });
+  const result = normalizeAiResult(content, posts, true);
+  assert.deepEqual(result.items.map(item => item.id), [101, 103]);
+  assert.deepEqual(result.missingIds, [102]);
+  assert.throws(() => normalizeAiResult(content, posts), /item count mismatch/);
+});
+
+test("RSS parser imports BBC Russian stories with safe article links", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0"><channel>
+    <item>
+      <title><![CDATA[В России сообщили о новом событии в регионах]]></title>
+      <description><![CDATA[Подробности события и комментарии участников.]]></description>
+      <link>https://www.bbc.com/russian/articles/example-story</link>
+      <pubDate>Sun, 20 Dec 2026 08:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Unsafe external link should be dropped</title>
+      <description>Some description with enough text to pass the length check.</description>
+      <link>https://evil.example/redirect</link>
+      <pubDate>Sun, 20 Dec 2026 08:01:00 GMT</pubDate>
+    </item>
+  </channel></rss>`;
+  const descriptor = rssSourceDescriptor("https://feeds.bbci.co.uk/russian/rss.xml");
+  assert.equal(descriptor.source_title, "BBC Русская служба");
+  const posts = parseRssFeed(xml, "https://feeds.bbci.co.uk/russian/rss.xml");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].source, descriptor.source);
+  assert.equal(posts[0].source_title, "BBC Русская служба");
+  assert.match(posts[0].url, /^https:\/\/www\.bbc\.com\/russian\//);
+  assert.match(posts[0].text, /комментарии участников/);
+});
+
+test("RSS parser accepts Atom links and rejects non-HTTPS feed URLs", () => {
+  const xml = `<feed xmlns="http://www.w3.org/2005/Atom">
+    <entry>
+      <title>World news update</title>
+      <summary>Several officials issued statements after a regional meeting.</summary>
+      <link rel="alternate" href="https://www.theguardian.com/world/2026/dec/20/example"/>
+      <published>2026-12-20T08:30:00Z</published>
+    </entry>
+  </feed>`;
+  const posts = parseRssFeed(xml, "https://www.theguardian.com/world/rss");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].source_title, "The Guardian");
+  assert.match(posts[0].url, /theguardian\.com/);
+  assert.throws(() => rssSourceDescriptor("http://feeds.bbci.co.uk/russian/rss.xml"), /HTTPS/);
+});
 
 test("image queries are normalized, deduplicated and reject CJK contamination", () => {
   const values = normalizeImageSearchQueries([
