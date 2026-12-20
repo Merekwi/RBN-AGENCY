@@ -580,7 +580,7 @@ async function collectRssSource(feedUrl) {
   const summary={source:descriptor.source,fetched:posts.length,inserted:0,baselined:0};
   if(!posts.length)return summary;
   const state=await query("SELECT last_message_id FROM public.news_source_state WHERE source=$1",[descriptor.source]);
-  const cutoff=state.length?Date.now()-24*60*60*1000:Date.now()-6*60*60*1000;
+  const cutoff=Date.now()-6*60*60*1000;
   const eligible=posts.filter(post=>new Date(post.posted_at).getTime()>=cutoff);
   for(const post of eligible) {
     const inserted=await query(
@@ -1303,7 +1303,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,quotaProvider,model,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,model,reason:"daily_limit"};}
   const batchLimit=provider==="kyrune"?KYRUNE_AI_BATCH:MAX_AI_BATCH;
   await pruneRecentDuplicates();
-  const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,video_urls,telegraph_url,telegraph_image_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
+  const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,video_urls,telegraph_url,telegraph_image_url FROM public.news_posts WHERE status='new' ORDER BY posted_at DESC,id DESC LIMIT "+batchLimit);
   if (!posts.length) return {analyzed:0,quota:quota.used,provider};
   const enrichedPosts=await Promise.all(posts.map(async post=>{
     const withRia=await enrichRiaArticle(post);
