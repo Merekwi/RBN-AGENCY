@@ -1142,6 +1142,26 @@ async function sendTelegram(botToken,chatId,text,replyToMessageId=null) {
   if(!response.ok||!data.ok)throw new Error("Telegram sendMessage failed: "+String(data.description||response.status).slice(0,200));
   return data.result;
 }
+async function sendTelegramLong(botToken,chatId,text,replyToMessageId=null) {
+  const source=String(text||"");
+  if(source.length<=3900)return sendTelegram(botToken,chatId,source,replyToMessageId);
+  const lines=source.split("\n"),chunks=[];
+  let current="";
+  for(const line of lines) {
+    if(line.length>3900)throw new Error("A single formatted line exceeds Telegram message limit; refusing to split HTML markup");
+    const candidate=current?current+"\n"+line:line;
+    if(candidate.length>3900){if(current)chunks.push(current);current=line;}
+    else current=candidate;
+  }
+  if(current)chunks.push(current);
+  let reply=replyToMessageId,result=null;
+  for(let i=0;i<chunks.length;i++) {
+    result=await sendTelegram(botToken,chatId,chunks[i],reply);
+    reply=result?.message_id||null;
+  }
+  log("telegram_long_message_split",{chunks:chunks.length,totalLength:source.length});
+  return result;
+}
 async function telegramMethod(botToken,method,payload) {
   const response=await fetch("https://api.telegram.org/bot"+botToken+"/"+method,{
     method:"POST",headers:{"content-type":"application/json"},
@@ -1874,7 +1894,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(post.video_url) {
     try {
       const mediaMessage=await sendTelegramVideo(botToken,targetChannel,post.video_url,formatPhotoCaption(post,urgent),post.url||"https://t.me");
-      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
       log("source_video_published",{source:post.source,postId:Number(post.id),fullTextLength:fullText.length});
       return true;
     } catch(error){log("source_video_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
@@ -1883,7 +1903,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(preferredPhotoUrl) {
     try {
       const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,formatPhotoCaption(post,urgent));
-      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
       log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),fullTextLength:fullText.length});
       return true;
     }catch(error){log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
@@ -1892,7 +1912,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(openversePhoto) {
     try {
       const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,openversePhotoCaption(post,openversePhoto,urgent));
-      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
       log("openverse_photo_published",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,fullTextLength:fullText.length});
       return true;
     }catch(error){log("openverse_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
@@ -1900,8 +1920,8 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   const commonsPhoto=await findWikimediaNewsPhoto(post);
   if(commonsPhoto) {
     try {
-      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,commonsPhotoPhotoCaption(post,commonsPhoto,urgent));
-      await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,commonsPhotoCaption(post,commonsPhoto,urgent));
+      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
       log("wikimedia_photo_published",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,fullTextLength:fullText.length});
       return true;
     }catch(error){log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
@@ -1915,7 +1935,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
         const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
         const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
         const mediaMessage=await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent),mime,filename);
-        await sendTelegram(botToken,targetChannel,fullText,mediaMessage?.message_id);
+        await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
         log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,fullTextLength:fullText.length});
         return true;
       }
@@ -1926,7 +1946,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
     }
   }else log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
   log("news_published_without_image",{source:post.source,postId:Number(post.id)});
-  await sendTelegram(botToken,targetChannel,fullText);
+  await sendTelegramLong(botToken,targetChannel,fullText);
   return true;
 }
 async function claimPublicationSlot() {
@@ -1990,7 +2010,7 @@ function formatDigest(posts) {
     lines.push("<a href=\""+htmlEscape(post.url||"")+"\">Источник: "+htmlEscape(post.source_title||post.source)+"</a>","");
   }
   lines.push("<i>Сводка основана на публикациях отслеживаемых источников. Заявления сторон не считаются независимо подтверждёнными без отдельной проверки.</i>");
-  return lines.join("\n").slice(0,3900);
+  return lines.join("\n");
 }
 async function publishDigestIfDue(config,credentials) {
   const key="last_digest_at",last=await getRuntime(key),now=Date.now();
@@ -2053,7 +2073,7 @@ function formatDailyRoundup(posts,dateKey) {
   lines.push("");
   lines.push("──────────────");
   lines.push("<i>RBN Agency · коротко о главном</i>");
-  return lines.join("\n").slice(0,3900);
+  return lines.join("\n");
 }
 async function runPinnedTest() {
   const already=await getRuntime("manual_pin_test_at");
@@ -2083,7 +2103,7 @@ async function runPinnedTest() {
   if(pending&&pending.date===dateKey&&String(pending.chatId)===chatId&&Number(pending.messageId)>0) {
     message={message_id:Number(pending.messageId)};
   } else {
-    message=await sendTelegram(credentials.botToken,chatId,text);
+    message=await sendTelegramLong(credentials.botToken,chatId,text);
     await setRuntime("manual_pin_test_pending",JSON.stringify({date:dateKey,chatId,messageId:message.message_id}));
   }
   await pinTelegramMessage(credentials.botToken,chatId,message.message_id);
@@ -2129,7 +2149,7 @@ async function runDailyDigest() {
       return {ok:true,waitingForStories:true,date:dateKey};
     }
     const text=formatDailyRoundup(posts,dateKey);
-    message=await sendTelegram(credentials.botToken,chatId,text);
+    message=await sendTelegramLong(credentials.botToken,chatId,text);
     await setRuntime("daily_digest_pending",JSON.stringify({date:dateKey,chatId,messageId:message.message_id,storyCount:posts.length}));
     log("daily_digest_message_sent",{date:dateKey,messageId:message.message_id,stories:posts.length});
   }
