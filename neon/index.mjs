@@ -2583,7 +2583,7 @@ async function runCollectionTick() {
     if(!sources.length) return {ok:true,checked:0,reason:"no_sources"};
     const pressureRows=await query("SELECT count(*)::int AS fresh FROM public.news_posts WHERE status='new'");
     const freshBacklog=Number(pressureRows[0]?.fresh||0);
-    const sourceBudget=freshBacklog>=18?5:freshBacklog>=6?4:3;
+    const sourceBudget=Math.min(sources.length,freshBacklog>=36?3:freshBacklog>=18?4:freshBacklog>=6?6:10);
     const cursorRaw=await getRuntime("source_collection_cursor");
     let cursor=((Number(cursorRaw)||0)%sources.length+sources.length)%sources.length;
     const scanned=[],failures=[];
@@ -2625,7 +2625,7 @@ function adaptiveAiPassBudget(backlog,oldestAgeSeconds) {
   return 1;
 }
 function isKyruneDailyQuotaError(message) {
-  return /pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached|daily free allocation|all.{0,20}keys.{0,20}exhausted/i.test(String(message||""));
+  return /pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached|daily free allocation|daily request cap|free requests? (?:are )?(?:used|exhausted)|HTTP 403|all.{0,20}keys.{0,20}exhausted/i.test(String(message||""));
 }
 function isKyruneTimeoutError(message) {
   return /timed? ?out|operation was aborted|aborterror/i.test(String(message||""));
@@ -2651,10 +2651,12 @@ async function runAiBacklogTick() {
   }
   try {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
-    const initialOpenQuota=await getQuota("openrouter"),initialKyruneQuota=await getQuota("kyrune");
-    const totalQuota=initialOpenQuota.used+initialKyruneQuota.used;
+    const initialOpenQuota=await getQuota("openrouter");
+    const initialKyruneQuota=await getQuota("kyrune");
+    const initialBaseQuota=await getQuota("kyrune_base");
+    const totalQuota=initialOpenQuota.used+initialKyruneQuota.used+initialBaseQuota.used;
     if(totalQuota>=DAILY_AI_LIMIT) {
-      log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:initialOpenQuota.used,kyrune:initialKyruneQuota.used,remaining:remainingBefore});
+      log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:initialOpenQuota.used,kyruneMini:initialKyruneQuota.used,kyruneBase:initialBaseQuota.used,remaining:remainingBefore});
       return {ok:true,waitingForDailyReset:true,remaining:remainingBefore,quota:totalQuota,limit:DAILY_AI_LIMIT};
     }
     const now=Date.now(),dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
@@ -2667,10 +2669,14 @@ async function runAiBacklogTick() {
     }
     const maxPasses=adaptiveAiPassBudget(remainingBefore,oldestBefore);
     let preferredModel=String(await getRuntime("kyrune_last_good_model")||"kyrune-mini-1.0-free");
-    const modelOrder=[preferredModel,"glm-5.3-flash","glm-5.3","kyrune-mini-1.0-free"].filter((value,index,all)=>value&&all.indexOf(value)===index);
-    const pauseRaw=await getRuntime("kyrune_pool_paused_until");
-    let pauseUntil=pauseRaw?Date.parse(pauseRaw):0;
-    let kyruneBlocked=Number.isFinite(pauseUntil)&&pauseUntil>Date.now();
+    const modelOrder=kyruneModelOrder("news_analysis_editorial",preferredModel);
+    const miniPauseRaw=await getRuntime("kyrune_pool_paused_until");
+    const basePauseRaw=await getRuntime("kyrune_base_pool_paused_until");
+    let miniPauseUntil=miniPauseRaw?Date.parse(miniPauseRaw):0;
+    let basePauseUntil=basePauseRaw?Date.parse(basePauseRaw):0;
+    let miniBlocked=Number.isFinite(miniPauseUntil)&&miniPauseUntil>Date.now();
+    let baseBlocked=Number.isFinite(basePauseUntil)&&basePauseUntil>Date.now();
+    let providerBlocked=false;
     let passes=0,totalAnalyzed=0,providerUsed="none";
     const batches=[];
     let lastFailure="";
@@ -2678,55 +2684,74 @@ async function runAiBacklogTick() {
     for(let pass=0;pass<maxPasses;pass++) {
       const countRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
       const remaining=Number(countRows[0]?.count||0);
-      if(!remaining) break;
+      if(!remaining)break;
       let batchResult=null,batchProvider="";
-      const currentKyrune=await getQuota("kyrune");
-      if(!kyruneBlocked&&currentKyrune.used<KYRUNE_POOL_DAILY_LIMIT) {
-        for(const model of modelOrder) {
-          const latest=await getQuota("kyrune");
-          if(latest.used>=KYRUNE_POOL_DAILY_LIMIT) break;
-          const modelPauseRaw=await getRuntime(kyruneModelCooldownKey(model));
-          const modelPause=modelPauseRaw?Date.parse(modelPauseRaw):0;
-          if(Number.isFinite(modelPause)&&modelPause>Date.now()) {
-            log("kyrune_model_temporarily_skipped",{model,cooldownUntil:new Date(modelPause).toISOString()});
+      for(const model of modelOrder) {
+        if(providerBlocked)break;
+        const isMini=kyruneQuotaBucket(model)==="kyrune";
+        if((isMini&&miniBlocked)||(!isMini&&baseBlocked))continue;
+        const quotaType=isMini?"kyrune":"kyrune_base";
+        const modelLimit=isMini?KYRUNE_POOL_DAILY_LIMIT:KYRUNE_BASE_MODEL_DAILY_LIMIT;
+        const latest=await getQuota(quotaType);
+        if(latest.used>=modelLimit) {
+          if(isMini)miniBlocked=true;else baseBlocked=true;
+          log("kyrune_model_pool_limit_reached",{model,quotaType,used:latest.used,limit:modelLimit});
+          continue;
+        }
+        const modelPauseRaw=await getRuntime(kyruneModelCooldownKey(model));
+        const modelPause=modelPauseRaw?Date.parse(modelPauseRaw):0;
+        if(Number.isFinite(modelPause)&&modelPause>Date.now()) {
+          log("kyrune_model_temporarily_skipped",{model,cooldownUntil:new Date(modelPause).toISOString()});
+          continue;
+        }
+        try {
+          const result=await analyzeBatch(null,config,"kyrune",model);
+          if(result?.analyzed>0) {
+            batchResult=result;batchProvider="kyrune";preferredModel=model;
+            await setRuntime("kyrune_last_good_model",model);
+            await setRuntime(kyruneModelCooldownKey(model),"");
+            if(isMini)await setRuntime("kyrune_pool_paused_until","");
+            else await setRuntime("kyrune_base_pool_paused_until","");
+            break;
+          }
+          if(result?.reason==="daily_limit") {
+            if(isMini)miniBlocked=true;else baseBlocked=true;
             continue;
           }
-          try {
-            const result=await analyzeBatch(null,config,"kyrune",model);
-            if(result?.analyzed>0) {
-              batchResult=result;batchProvider="kyrune";preferredModel=model;
-              await setRuntime("kyrune_pool_paused_until","");
-              await setRuntime(kyruneModelCooldownKey(model),"");
-              break;
-            }
-            if(result?.reason==="daily_limit") break;
-            if(result?.analyzed===0) {batchResult=result;batchProvider="kyrune";break;}
-          } catch(error) {
-            lastFailure=String(error.message||error).slice(0,260);
-            if(isKyruneDailyQuotaError(lastFailure)) {
-              kyruneBlocked=true;
-              pauseUntil=new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth(),new Date().getUTCDate()+1,0,5,0)).getTime();
-              await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
-              log("kyrune_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:new Date(pauseUntil).toISOString()});
-              break;
-            }
-            if(isKyruneTimeoutError(lastFailure)) {
-              timedOutModels++;
-              const modelCooldownUntil=Date.now()+3*60*1000;
-              await setRuntime(kyruneModelCooldownKey(model),new Date(modelCooldownUntil).toISOString());
-              log("kyrune_model_timeout_cooldown",{model,error:lastFailure,cooldownUntil:new Date(modelCooldownUntil).toISOString(),tryingNextModel:true});
-              // A slow model does not mean all six pool keys are exhausted.
-              continue;
-            }
-            if(isKyruneTransientError(lastFailure)) {
-              kyruneBlocked=true;
-              pauseUntil=Date.now()+90_000;
-              await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
-              log("kyrune_pool_short_cooldown",{model,error:lastFailure,pauseUntil:new Date(pauseUntil).toISOString()});
-              break;
-            }
-            log("kyrune_model_output_rejected",{model,error:lastFailure,tryingNextModel:true});
+          if(result?.analyzed===0) {
+            batchResult=result;batchProvider="kyrune";
+            break;
           }
+        } catch(error) {
+          lastFailure=String(error.message||error).slice(0,260);
+          if(isKyruneDailyQuotaError(lastFailure)) {
+            const resetAt=nextUtcQuotaReset();
+            if(isMini) {
+              miniBlocked=true;miniPauseUntil=Date.parse(resetAt);
+              await setRuntime("kyrune_pool_paused_until",resetAt);
+              log("kyrune_mini_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:resetAt});
+            } else {
+              baseBlocked=true;basePauseUntil=Date.parse(resetAt);
+              await setRuntime("kyrune_base_pool_paused_until",resetAt);
+              log("kyrune_base_model_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:resetAt});
+            }
+            continue;
+          }
+          if(isKyruneTimeoutError(lastFailure)) {
+            timedOutModels++;
+            const modelCooldownUntil=Date.now()+3*60*1000;
+            await setRuntime(kyruneModelCooldownKey(model),new Date(modelCooldownUntil).toISOString());
+            log("kyrune_model_timeout_cooldown",{model,error:lastFailure,cooldownUntil:new Date(modelCooldownUntil).toISOString(),tryingNextModel:true});
+            continue;
+          }
+          if(isKyruneTransientError(lastFailure)) {
+            providerBlocked=true;
+            const cooldownUntil=new Date(Date.now()+90_000).toISOString();
+            await setRuntime("kyrune_provider_paused_until",cooldownUntil);
+            log("kyrune_provider_short_cooldown",{model,error:lastFailure,pauseUntil:cooldownUntil});
+            break;
+          }
+          log("kyrune_model_output_rejected",{model,error:lastFailure,tryingNextModel:true});
         }
       }
       const latestOpen=await getQuota("openrouter");
@@ -2740,37 +2765,38 @@ async function runAiBacklogTick() {
         }
       }
       if(!batchResult||Number(batchResult.analyzed||0)<=0) {
-        if(timedOutModels>=2&&!kyruneBlocked) {
-          pauseUntil=Date.now()+45_000;
-          kyruneBlocked=true;
-          await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
-          log("kyrune_pool_short_cooldown_after_model_timeouts",{timedOutModels,pauseUntil:new Date(pauseUntil).toISOString()});
-        }
-        log("ai_adaptive_pass_stopped",{pass:pass+1,maxPasses,remaining,lastFailure,kyruneBlocked,preferredModel,timedOutModels});
+        log("ai_adaptive_pass_stopped",{pass:pass+1,maxPasses,remaining,lastFailure,miniBlocked,baseBlocked,providerBlocked,preferredModel,timedOutModels});
         break;
       }
       passes++;
       totalAnalyzed+=Number(batchResult.analyzed||0);
       providerUsed=batchProvider;
-      batches.push({pass:passes,provider:batchProvider,model:batchResult.model||null,analyzed:Number(batchResult.analyzed||0),quota:Number(batchResult.quota||0)});
+      batches.push({pass:passes,provider:batchProvider,model:batchResult.model||null,quotaProvider:batchResult.quotaProvider||null,analyzed:Number(batchResult.analyzed||0),quota:Number(batchResult.quota||0)});
       const afterRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
       const afterRemaining=Number(afterRows[0]?.count||0);
       log("ai_adaptive_pass_complete",{pass:passes,maxPasses,initialBacklog:remainingBefore,processed:Number(batchResult.analyzed||0),remaining:afterRemaining,provider:batchProvider,model:batchResult.model||null});
-      if(afterRemaining===0) break;
+      if(afterRemaining===0)break;
     }
     const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel,credentials):0;
     const scheduledAssigned=await scheduleQueuedPosts();
     const after=await query("SELECT count(*)::int AS count,EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
     const remaining=Number(after[0]?.count||0),oldestAgeSeconds=Number(after[0]?.oldest_age_seconds||0);
-    const latestOpen=await getQuota("openrouter"),latestKyrune=await getQuota("kyrune");
+    const latestOpen=await getQuota("openrouter"),latestKyrune=await getQuota("kyrune"),latestBase=await getQuota("kyrune_base");
     const result={
       ok:true,passes,maxPasses,analyzed:totalAnalyzed,batches,provider:providerUsed,
       urgentPublished,scheduledAssigned,remaining,oldestAgeSeconds,complete:remaining===0,
-      quota:{kyruneUsed:latestKyrune.used,kyruneLimit:KYRUNE_POOL_DAILY_LIMIT,openrouterUsed:latestOpen.used,openrouterLimit:OPENROUTER_DAILY_LIMIT},
-      poolPausedUntil:kyruneBlocked&&pauseUntil?new Date(pauseUntil).toISOString():null
+      quota:{
+        kyruneMiniUsed:latestKyrune.used,kyruneMiniLimit:KYRUNE_POOL_DAILY_LIMIT,
+        kyruneBaseUsed:latestBase.used,kyruneBaseLimit:KYRUNE_BASE_MODEL_DAILY_LIMIT,
+        openrouterUsed:latestOpen.used,openrouterLimit:OPENROUTER_DAILY_LIMIT
+      },
+      miniPoolPausedUntil:miniBlocked&&miniPauseUntil?new Date(miniPauseUntil).toISOString():null,
+      basePoolPausedUntil:baseBlocked&&basePauseUntil?new Date(basePauseUntil).toISOString():null,
+      providerBlocked
     };
-    if(remaining>0) log("ai_adaptive_backlog_remains",{remaining,oldestAgeSeconds,passes,maxPasses,quota:result.quota});
+    if(remaining>0)log("ai_adaptive_backlog_remains",{remaining,oldestAgeSeconds,passes,maxPasses,quota:result.quota});
     log("ai_worker_tick_complete",result);
+    await recordPipelineMetric("ai_worker_tick",{provider:providerUsed,details:{remaining,passes,maxPasses,quota:result.quota}});
     return result;
   } catch(error) {
     const message=String(error.message||error).slice(0,300);
@@ -2778,6 +2804,7 @@ async function runAiBacklogTick() {
     return {ok:false,error:message,remaining:remainingBefore};
   } finally { await releaseAiLock(); }
 }
+
 async function diagnostic() {
   const report={database:false,decrypt:false,telegram:false,openrouter:false,sources:{}};
   await query("SELECT 1 AS ok");report.database=true;
