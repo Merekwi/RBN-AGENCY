@@ -1973,13 +1973,101 @@ function commonsSemanticTokens(value) {
     [/британ|лондон|великобритан|англи/,"United Kingdom London"],[/индия|дели/,"India Delhi"],
     [/египет|каир/,"Egypt Cairo"],[/саудов.*арав|эр.?рияд/,"Saudi Arabia Riyadh"],
     [/оаэ|дубай|абу.?даби/,"United Arab Emirates Dubai"],[/канада|торонто|оттава/,"Canada Toronto Ottawa"],
-    [/бразил|сан.?паулу/,"Brazil Sao Paulo"],[/австрал|сидней/,"Australia Sydney"]
+    [/бразил|сан.?паулу/,"Brazil Sao Paulo"],[/австрал|сидней/,"Australia Sydney"],
+    [/куб|кубин|havana|cuba/,"Cuba Havana"],[/буркин|уагадугу|burkina|ouagadougou/,"Burkina Faso Ouagadougou"],
+    [/коре[яй]|пхеньян|сеул|pyongyang|seoul/,"North Korea Pyongyang South Korea Seoul"],
+    [/польш|варшав|poland|warsaw/,"Poland Warsaw"],[/серби|белград|serbia|belgrade/,"Serbia Belgrade"],
+    [/нидерланд|амстердам|netherlands|amsterdam/,"Netherlands Amsterdam"],[/бельги|брюссел|belgium|brussels/,"Belgium Brussels"],
+    [/швед|стокгольм|sweden|stockholm/,"Sweden Stockholm"],[/норвег|осло|norway|oslo/,"Norway Oslo"],
+    [/финлянд|хельсинки|finland|helsinki/,"Finland Helsinki"],[/латви|рига|latvia|riga/,"Latvia Riga"],
+    [/литв|вильнюс|lithuania|vilnius/,"Lithuania Vilnius"],[/португал|лиссабон|portugal|lisbon/,"Portugal Lisbon"],
+    [/мексик|мехико|mexico|mexico city/,"Mexico Mexico City"],[/аргентин|буэнос.?айрес|argentina/,"Argentina Buenos Aires"],
+    [/чили|сантьяго|chile|santiago/,"Chile Santiago"],[/колумби|богот|colombia|bogota/,"Colombia Bogota"],
+    [/нигери|абудж|лагос|nigeria|abuja|lagos/,"Nigeria Abuja Lagos"],[/кени|найроб|kenya|nairobi/,"Kenya Nairobi"],
+    [/эфиоп|аддис|ethiopia|addis ababa/,"Ethiopia Addis Ababa"],[/пакистан|исламабад|pakistan|islamabad|karachi/,"Pakistan Islamabad Karachi"],
+    [/бангладеш|дака|bangladesh|dhaka/,"Bangladesh Dhaka"],[/вьетнам|ханой|хошимин|vietnam|hanoi/,"Vietnam Hanoi Ho Chi Minh"],
+    [/таиланд|бангкок|thailand|bangkok/,"Thailand Bangkok"],[/индонез|джакарт|indonesia|jakarta/,"Indonesia Jakarta"],
+    [/малайз|куала.?лумпур|malaysia/,"Malaysia Kuala Lumpur"],[/филиппин|манил|philippines|manila/,"Philippines Manila"]
   ];
   const out=[];
   for(const [pattern,terms] of rules) if(pattern.test(text)) {
     for(const token of terms.split(" ")) if(!out.includes(token.toLowerCase())) out.push(token.toLowerCase());
   }
   return out;
+}
+const IMAGE_GEO_ALIASES=[
+  ["cuba",["cuba","cuban","havana","santiago de cuba"]],
+  ["burkina faso",["burkina faso","burkina","ouagadougou"]],
+  ["russia",["russia","russian","moscow","saint petersburg","st petersburg","novosibirsk","sochi","crimea","sevastopol","москв","росси","крым","севастопол","санкт петербург"]],
+  ["ukraine",["ukraine","ukrainian","kyiv","kiev","kharkiv","odessa","odesa","lviv","zaporizhzhia","киев","київ","украин","львов","харьков","одесс","запорож"]],
+  ["united states",["united states","usa","washington","new york","los angeles","chicago","miami","houston","san francisco","америк","сша"]],
+  ["israel",["israel","israeli","tel aviv","jerusalem","haifa","израил","тель авив","иерусалим"]],
+  ["palestine",["palestine","gaza","west bank","ramallah","палестин","газа","рамалла"]],
+  ["iran",["iran","iranian","tehran","иран","тегеран"]],
+  ["china",["china","chinese","beijing","shanghai","hong kong","guangzhou","китай","пекин","шанхай"]],
+  ["france",["france","french","paris","lyon","marseille","франц","париж"]],
+  ["germany",["germany","german","berlin","munich","hamburg","герман","берлин","мюнхен"]],
+  ["united kingdom",["united kingdom","britain","british","london","manchester","edinburgh","великобритан","лондон"]],
+  ["estonia",["estonia","estonian","tallinn","эстон","таллин"]],
+  ["turkey",["turkey","turkish","istanbul","ankara","турци","стамбул","анкара"]],
+  ["japan",["japan","japanese","tokyo","osaka","япон","токио"]],
+  ["italy",["italy","italian","rome","milan","naples","итал","рим","милан"]],
+  ["spain",["spain","spanish","madrid","barcelona","испан","мадрид","барселон"]],
+  ["india",["india","indian","new delhi","mumbai","индия","дели"]],
+  ["egypt",["egypt","cairo","египет","каир"]],
+  ["saudi arabia",["saudi arabia","riyadh","jeddah","саудов","рияд"]],
+  ["uae",["united arab emirates","uae","dubai","abu dhabi","оаэ","дубай"]],
+  ["canada",["canada","toronto","ottawa","montreal","vancouver","канада","торонто"]],
+  ["brazil",["brazil","sao paulo","rio de janeiro","бразил","сан паулу"]],
+  ["australia",["australia","sydney","canberra","melbourne","австрал","сидней"]],
+  ["north korea",["north korea","pyongyang","северная корея","пхеньян"]],
+  ["south korea",["south korea","seoul","южная корея","сеул"]],
+  ["poland",["poland","warsaw","польш","варшав"]],
+  ["serbia",["serbia","belgrade","серби","белград"]],
+  ["czech republic",["czech republic","prague","чех","праг"]],
+  ["netherlands",["netherlands","amsterdam","нидерланд","амстердам"]],
+  ["belgium",["belgium","brussels","бельги","брюссел"]],
+  ["sweden",["sweden","stockholm","швед","стокгольм"]],
+  ["norway",["norway","oslo","норвег","осло"]],
+  ["finland",["finland","helsinki","финлянд","хельсинки"]],
+  ["latvia",["latvia","riga","латви","рига"]],
+  ["lithuania",["lithuania","vilnius","литв","вильнюс"]],
+  ["portugal",["portugal","lisbon","португал","лиссабон"]],
+  ["mexico",["mexico","mexico city","мексик","мехико"]],
+  ["argentina",["argentina","buenos aires","аргентин","буэнос айрес"]],
+  ["chile",["chile","santiago","чили","сантьяго"]],
+  ["colombia",["colombia","bogota","колумби","богот"]],
+  ["nigeria",["nigeria","abuja","lagos","нигери","абудж","лагос"]],
+  ["kenya",["kenya","nairobi","кени","найроб"]],
+  ["ethiopia",["ethiopia","addis ababa","эфиоп","аддис"]],
+  ["pakistan",["pakistan","islamabad","karachi","пакистан","исламабад"]],
+  ["bangladesh",["bangladesh","dhaka","бангладеш","дака"]],
+  ["vietnam",["vietnam","hanoi","ho chi minh","вьетнам","ханой"]],
+  ["thailand",["thailand","bangkok","таиланд","бангкок"]],
+  ["indonesia",["indonesia","jakarta","индонез","джакарт"]],
+  ["malaysia",["malaysia","kuala lumpur","малайз","куала лумпур"]],
+  ["philippines",["philippines","manila","филиппин","манил"]]
+];
+function imageGeoCountrySet(value) {
+  const expanded=[String(value||""),...commonsSemanticTokens(value)].join(" ").toLowerCase().replace(/ё/g,"е");
+  const normalized=" "+expanded.replace(/[^a-zа-яё0-9]+/giu," ")+" ";
+  const countries=new Set();
+  for(const [country,aliases] of IMAGE_GEO_ALIASES) {
+    if(aliases.some(alias=>{
+      const token=" "+alias.toLowerCase().replace(/[^a-zа-яё0-9]+/giu," ")+" ";
+      return normalized.includes(token);
+    }))countries.add(country);
+  }
+  return countries;
+}
+function imageHasGeographicConflict(post,candidateText) {
+  const entities=normalizeEventEntities(post?.event_entities);
+  const regions=Array.isArray(post?.regions)?post.regions.join(" "):String(post?.regions||"");
+  const storyLocation=[post?.event_place,regions,...entities.locations].filter(Boolean).join(" ");
+  const storyCountries=imageGeoCountrySet(storyLocation);
+  if(!storyCountries.size)return false;
+  const candidateCountries=imageGeoCountrySet(candidateText);
+  return candidateCountries.size>0&&![...candidateCountries].some(country=>storyCountries.has(country));
 }
 const IMAGE_PERSON_ENTITIES=[
   {key:"macron",pattern:/макрон\w*|macron\b/i,query:"Emmanuel Macron",aliases:["macron","makron"]},
@@ -2074,6 +2162,7 @@ function imageCandidateScore(post,page,metadata) {
   const subjectText=title+" "+description,metaText=subjectText+" "+categories;
   const subjectTokens=new Set([...imageSearchTokens(subjectText,180),...commonsSemanticTokens(subjectText),...rawImageNameTokens(subjectText)]);
   const candidateTokens=new Set([...imageSearchTokens(metaText,180),...commonsSemanticTokens(metaText),...rawImageNameTokens(metaText)]);
+  if(imageHasGeographicConflict(post,metaText))return null;
   const matched=core.filter(token=>candidateTokens.has(token)),headlineMatched=headlineTokens.filter(token=>subjectTokens.has(token));
   const eventMatched=eventTokens.filter(token=>subjectTokens.has(token)),anchors=eventImageSubjectAnchors(post);
   const subjectMatched=anchors.filter(token=>candidateTokens.has(token)),namedPerson=primaryNamedImageSubject(post);
@@ -2096,6 +2185,7 @@ function imageFallbackCandidateScore(post,page,metadata) {
   const title=String(page.title||"").replace(/^File:/i,""),description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const subjectText=(title+" "+description).toLowerCase().replace(/[_-]+/g," "),metaText=subjectText+" "+categories.toLowerCase().replace(/[_-]+/g," ");
+  if(imageHasGeographicConflict(post,metaText))return null;
   if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner|coat of arms|symbol)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(metaText))return null;
   const story=[post.headline,post.event_title,post.event_action,post.event_place,post.summary,post.text].filter(Boolean).join(" ");
   const storyTokens=new Set([...imageSearchTokens(story,30),...commonsSemanticTokens(story)]);
@@ -2113,7 +2203,7 @@ function imageFallbackCandidateScore(post,page,metadata) {
 function topicImageFallbackSpec(post={}) {
   const text=[post.topic,post.headline,post.event_title,post.event_action,post.summary,post.text].filter(Boolean).join(" ").toLowerCase().replace(/ё/g,"е");
   const placeText=[post.event_place,post.regions,normalizeEventEntities(post.event_entities).locations.join(" ")].filter(Boolean).join(" ");
-  const placeTokens=commonsSemanticTokens(placeText).filter(token=>/^(russia|ukraine|china|israel|iran|france|germany|estonia|japan|turkey|italy|spain|united|states|canada|brazil|australia|moscow|paris|berlin|london|rome|milan|tokyo|beijing|istanbul|dubai)$/.test(token));
+  const placeTokens=commonsSemanticTokens(placeText).filter(token=>/^(russia|ukraine|china|israel|iran|france|germany|estonia|japan|turkey|italy|spain|united|states|canada|brazil|australia|moscow|paris|berlin|london|rome|milan|tokyo|beijing|istanbul|dubai|cuba|burkina|faso|poland|serbia|czech|republic|netherlands|belgium|sweden|norway|finland|latvia|lithuania|portugal|mexico|argentina|chile|colombia|nigeria|kenya|ethiopia|pakistan|bangladesh|vietnam|thailand|indonesia|malaysia|philippines)$/.test(token));
   const place=placeTokens.slice(0,2).join(" ")||"";
   const rules=[
     [/праздн|нерабоч|выходн|каникул|новогод|holiday|new year|public day off/,{terms:["holiday","holidays","calendar","celebration","new year"],queries:["public holidays "+place,"New Year holidays calendar "+place,"public holiday calendar "+place]}],
@@ -2122,7 +2212,7 @@ function topicImageFallbackSpec(post={}) {
     [/пожар|возгоран|дым|fire|wildfire/,{terms:["fire","firefighters","smoke","wildfire"],queries:["firefighters emergency response "+place,"wildfire landscape "+place,"fire safety emergency services"]}],
     [/дтп|авари|столкнов|крушен|катастроф|accident|crash|derailment/,{terms:["accident","crash","emergency","rescue"],queries:["road safety emergency services "+place,"traffic accident response photography","transport rescue services"]}],
     [/дрон|беспилот|бпла|ракет|обстрел|удар|военн|арм|military|drone|missile|war/,{terms:["military","aircraft","drone","defence","defense"],queries:["military equipment photography "+place,"aircraft radar surveillance systems","military infrastructure news photography"]}],
-    [/выбор|голосован|парламент|президент|правительств|министр|election|government|parliament|president/,{terms:["government","parliament","election","politics"],queries:["government building "+place,"parliament session photography "+place,"election voting polling station"]}],
+    [/выбор|голосован|парламент|президент|правительств|министр|election|government|parliament|president/,{terms:["government","parliament","election","politics"],queries:["government building "+place,"parliament session photography "+place,"election voting polling station "+place]}],
     [/суд|приговор|арест|закон|прокуратур|court|trial|law|justice/,{terms:["court","justice","law","judge"],queries:["courthouse exterior "+place,"courtroom legal system photography","justice law enforcement building"]}],
     [/импорт|экспорт|торгов|грузовик|автомобил|поставк|логист|фрахт|перевозк|trade|cargo|freight|truck|import|export/,{terms:["trade","cargo","freight","truck","logistics","transport"],queries:["freight trucks logistics transport","commercial trucks road freight","international trade cargo logistics"]}],
     [/банк|рынок|компани|бизнес|эконом|акци|инфляц|business|economy|finance|bank/,{terms:["business","economy","finance","bank","market"],queries:["business district "+place,"financial market economy photography","banking business office"]}],
@@ -3461,5 +3551,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
-export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
+export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, imageGeoCountrySet, imageHasGeographicConflict, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
