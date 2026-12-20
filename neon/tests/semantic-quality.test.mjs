@@ -107,6 +107,17 @@ test("short English event type labels are rejected", () => {
   }), true);
 });
 
+test("presidential statements do not trigger generic polling-station image searches", () => {
+  const spec = topicImageFallbackSpec({
+    headline: "Президент Кубы предупредил о последствиях возможной атаки",
+    summary: "Глава Кубы заявил о готовности ответить на возможную атаку.",
+    event_place: "Остров Кубы",
+    regions: ["Куба"]
+  });
+  assert.ok(spec.queries.some(query => /government building cuba/i.test(query)));
+  assert.equal(spec.queries.some(query => /polling station|election voting/i.test(query)), false);
+});
+
 test("photo selection rejects a different country even when topical words match", () => {
   const cubaStory = {
     headline: "Президент Кубы предупредил о последствиях возможной атаки",
