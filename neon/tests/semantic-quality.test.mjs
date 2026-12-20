@@ -93,6 +93,21 @@ test("English placeholder event metadata is rejected", () => {
   }), true);
 });
 
+test("image credit is one compact linked line with only provider and license code", () => {
+  const caption = appendPhotoCredit(
+    "News headline\\n\\nShort summary",
+    "Wikimedia Commons",
+    "CC0",
+    "https://commons.wikimedia.org/wiki/File:sample.jpg",
+    "https://creativecommons.org/publicdomain/zero/1.0/"
+  );
+  assert.match(caption, /WIKI/);
+  assert.match(caption, /CC0/);
+  assert.match(caption, /\\n\\n<a href=/);
+  assert.ok(caption.length <= 1024);
+  assert.equal(appendPhotoCredit("x".repeat(1020), "Wikimedia Commons", "PD", "https://example.com", "https://example.com/license"), null);
+});
+
 test("irrelevant image metadata is rejected while a broad topical image can pass", () => {
   const post = {
     headline: "В России объявили дополнительный нерабочий день на Новый год",
