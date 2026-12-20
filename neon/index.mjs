@@ -1311,7 +1311,8 @@ function formatSingleMediaArticleCaption(post,urgent=false) {
     caption=formatNews(candidate,urgent);
   }
   while(caption.length>1024&&candidate.why_it_matters) {
-    candidate.why_it_matters=compactEditorialText(candidate.why_it_matters,Math.max(0,candidate.why_it_matters.length-30));
+    const nextLength=candidate.why_it_matters.length-30;
+    candidate.why_it_matters=nextLength>0?compactEditorialText(candidate.why_it_matters,nextLength):"";
     caption=formatNews(candidate,urgent);
   }
   if(caption.length>1024)throw new Error("Cannot fit complete editorial caption into Telegram media limit");
