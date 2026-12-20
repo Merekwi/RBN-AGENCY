@@ -3263,7 +3263,6 @@ async function runCollectionTick() {
     return result;
   } finally { await releaseLock(); }
 }
-function adaptiveAiPassBudget
 function adaptiveAiPassBudget(backlog,oldestAgeSeconds) {
   const depth=Math.max(0,Number(backlog)||0),age=Math.max(0,Number(oldestAgeSeconds)||0);
   const pressure=depth+Math.min(24,Math.floor(age/60)*2);
