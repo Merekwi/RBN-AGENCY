@@ -507,6 +507,95 @@ function extractRssVideos(item,articleUrl) {
   return videos.slice(0,20);
 }
 function extractRssVideo(item,articleUrl) { return extractRssVideos(item,articleUrl)[0]||null; }
+function rssSourceDescriptor(feedUrl) {
+  const url=new URL(String(feedUrl||"").trim());
+  if(url.protocol!=="https:"||url.username||url.password)throw new Error("RSS feed must be a public HTTPS URL");
+  const host=url.hostname.toLowerCase();
+  let provider="rss",sourceTitle="RSS · "+host,allowedHosts=[host];
+  if(host==="feeds.bbci.co.uk"||host.endsWith(".bbci.co.uk")) {
+    provider="bbc";sourceTitle=/russian/i.test(url.pathname)?"BBC Русская служба":"BBC News";
+    allowedHosts=["bbc.com","bbc.co.uk","bbci.co.uk"];
+  } else if(host==="aljazeera.com"||host.endsWith(".aljazeera.com")) {
+    provider="aljazeera";sourceTitle="Al Jazeera English";allowedHosts=["aljazeera.com"];
+  } else if(host==="theguardian.com"||host.endsWith(".theguardian.com")) {
+    provider="guardian";sourceTitle="The Guardian";allowedHosts=["theguardian.com"];
+  } else if(host==="flipboard.com"||host.endsWith(".flipboard.com")) {
+    provider="ap";sourceTitle="Associated Press";allowedHosts=["flipboard.com","apnews.com"];
+  }
+  const path=url.pathname.split("/").filter(Boolean).join("_").replace(/[^a-z0-9_]+/gi,"_").replace(/^_+|_+$/g,"").slice(0,40)||"main";
+  const source=("rss_"+provider+"_"+path).toLowerCase().slice(0,64);
+  return {url:url.toString(),source,source_title:sourceTitle,allowedHosts};
+}
+function safeRssArticleUrl(candidate,descriptor) {
+  try {
+    const url=new URL(String(candidate||"").trim(),descriptor.url);
+    if(url.protocol!=="https:"||url.username||url.password)return null;
+    const host=url.hostname.toLowerCase();
+    if(!descriptor.allowedHosts.some(domain=>host===domain||host.endsWith("."+domain)))return null;
+    url.hash="";
+    return url.toString();
+  } catch { return null; }
+}
+function parseRssFeed(xml,feedUrl) {
+  const descriptor=rssSourceDescriptor(feedUrl);
+  const entries=[...String(xml||"").matchAll(/<(item|entry)\b[^>]*>([\s\S]*?)<\/\1>/gi)].slice(0,120);
+  const posts=[],seen=new Set();
+  for(const entry of entries) {
+    const item=entry[2];
+    const title=xmlField(item,"title");
+    const description=stripHtml(xmlField(item,"description")||xmlField(item,"summary"));
+    const encoded=stripHtml(xmlField(item,"content:encoded")||xmlField(item,"content"));
+    let link=xmlField(item,"link");
+    if(!link) {
+      const links=[...item.matchAll(/<link\b[^>]*>/gi)].map(match=>match[0]);
+      const preferred=links.find(tag=>!htmlAttribute(tag,"rel")||htmlAttribute(tag,"rel")==="alternate")||links[0];
+      if(preferred)link=htmlAttribute(preferred,"href");
+    }
+    const url=safeRssArticleUrl(link,descriptor);
+    const dateRaw=xmlField(item,"pubDate")||xmlField(item,"dc:date")||xmlField(item,"published")||xmlField(item,"updated")||xmlField(item,"date");
+    const date=dateRaw?new Date(dateRaw):null;
+    if(!title||!url||!date||Number.isNaN(date.getTime())||seen.has(url))continue;
+    seen.add(url);
+    const text=[title,description,encoded].filter(Boolean).join("\n\n").slice(0,12000);
+    if(text.length<20)continue;
+    const digest=createHash("sha256").update(url).digest("hex").slice(0,6);
+    const messageId=Number(BigInt(Math.floor(date.getTime()/1000))*1000000n+BigInt(parseInt(digest,16)%1000000));
+    if(!Number.isSafeInteger(messageId))continue;
+    posts.push({source:descriptor.source,source_title:descriptor.source_title,message_id:messageId,text,posted_at:date.toISOString(),url,media_url:null,video_url:null,video_urls:[]});
+  }
+  return posts.sort((a,b)=>a.message_id-b.message_id);
+}
+async function fetchRssSource(feedUrl) {
+  const descriptor=rssSourceDescriptor(feedUrl);
+  const response=await fetch(descriptor.url,{
+    headers:{"user-agent":"Mozilla/5.0 (compatible; RBNAgency/3.0; RSS monitor)","accept":"application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8"},
+    signal:AbortSignal.timeout(10000)
+  });
+  if(!response.ok)throw new Error("RSS HTTP "+response.status+" from "+new URL(descriptor.url).hostname);
+  const posts=parseRssFeed(await response.text(),descriptor.url);
+  return {descriptor,posts};
+}
+async function collectRssSource(feedUrl) {
+  const {descriptor,posts}=await fetchRssSource(feedUrl);
+  const summary={source:descriptor.source,fetched:posts.length,inserted:0,baselined:0};
+  if(!posts.length)return summary;
+  const state=await query("SELECT last_message_id FROM public.news_source_state WHERE source=$1",[descriptor.source]);
+  const cutoff=state.length?Date.now()-24*60*60*1000:Date.now()-6*60*60*1000;
+  const eligible=posts.filter(post=>new Date(post.posted_at).getTime()>=cutoff);
+  for(const post of eligible) {
+    const inserted=await query(
+      "INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,status) SELECT $1,$2,$3,$4,$5,$6,'new' WHERE NOT EXISTS (SELECT 1 FROM public.news_posts WHERE source=$1 AND url=$6) ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
+      [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url]
+    );
+    summary.inserted+=inserted.length;
+  }
+  const newest=Math.max(...posts.map(post=>post.message_id));
+  await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO UPDATE SET last_message_id=GREATEST(public.news_source_state.last_message_id,EXCLUDED.last_message_id),updated_at=now()",[descriptor.source,newest]);
+  if(!state.length)summary.baselined=1;
+  log("rss_source_scanned",{source:descriptor.source,fetched:summary.fetched,eligible:eligible.length,inserted:summary.inserted,lastMessageId:newest});
+  return summary;
+}
+
 function parseRiaRss(xml) {
   const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)].slice(0, 30);
   const posts = [];
@@ -581,7 +670,7 @@ async function fetchSource(username, afterId = 0) {
 }
 async function collectSources(config) {
   const sources=Array.isArray(config.sources)?config.sources:[];
-  const summary={checked:0,failed:[],inserted:0,baselined:0,pages:0};
+  const summary={checked:0,failed:[],inserted:0,baselined:0,pages:0,postsFetched:0};
   for (const raw of sources) {
     const username=String(raw).replace(/^@/,"").trim();
     if (!/^[A-Za-z0-9_]{4,64}$/.test(username)) continue;
@@ -590,6 +679,7 @@ async function collectSources(config) {
       const state=await query("SELECT last_message_id FROM public.news_source_state WHERE source=$1",[username]);
       const lastId=state.length?Number(state[0].last_message_id||0):0;
       const posts=await fetchSource(username,lastId);
+      summary.postsFetched+=posts.length;
       if (!posts.length) continue;
       summary.pages+=Math.max(1,Math.ceil(posts.length/20));
       const newest=Math.max(...posts.map(p=>p.message_id));
@@ -3122,48 +3212,59 @@ async function runCollectionTick() {
   }
   try {
     const row=await getConfig(),config=row.public_config||{};
-    const sources=Array.isArray(config.sources)?config.sources.map(v=>String(v).replace(/^@/,"").trim()).filter(Boolean):[];
-    if(!sources.length) {
-      await setRuntime("worker_collector_last_success_at",new Date().toISOString());
-      return {ok:true,checked:0,reason:"no_sources"};
+    const telegramSources=Array.isArray(config.sources)?config.sources.map(v=>String(v).replace(/^@/,"").trim()).filter(Boolean):[];
+    const rssSources=Array.isArray(config.rss_sources)?config.rss_sources.map(v=>String(v).trim()).filter(Boolean):[];
+    const allSources=[];
+    for(const value of telegramSources)allSources.push({type:"telegram",value,key:value});
+    const failures=[];
+    for(const value of rssSources) {
+      try { allSources.push({type:"rss",value,key:rssSourceDescriptor(value).source}); }
+      catch(error) { failures.push({source:value,error:String(error.message||error).slice(0,180)}); }
     }
-    const pressureRows=await query("SELECT count(*)::int AS fresh FROM public.news_posts WHERE status='new'");
-    const freshBacklog=Number(pressureRows[0]?.fresh||0);
-    const sourceBudget=Math.min(sources.length,freshBacklog>=36?3:freshBacklog>=18?4:freshBacklog>=6?6:10);
+    if(!allSources.length) {
+      await setRuntime("worker_collector_last_success_at",new Date().toISOString());
+      return {ok:true,checked:0,fetched:0,reason:"no_sources"};
+    }
     const cursorRaw=await getRuntime("source_collection_cursor");
-    let cursor=((Number(cursorRaw)||0)%sources.length+sources.length)%sources.length;
-    const scanned=[],failures=[];
-    let inserted=0,checked=0,pages=0;
+    let cursor=((Number(cursorRaw)||0)%allSources.length+allSources.length)%allSources.length;
+    const sourceBudget=allSources.length;
+    const scanned=[];
+    let inserted=0,checked=0,pages=0,fetched=0;
     const startedAt=Date.now();
-    for(let offset=0;offset<Math.min(sourceBudget,sources.length);offset++) {
-      const source=sources[cursor];
+    for(let offset=0;offset<sourceBudget;offset++) {
+      const entry=allSources[cursor],source=entry.key;
       try {
-        const result=await collectSources({...config,sources:[source]});
-        scanned.push(source);
-        checked+=Number(result?.checked||0);
-        inserted+=Number(result?.inserted||0);
-        pages+=Number(result?.pages||0);
-        if(Array.isArray(result?.failed)) failures.push(...result.failed.map(item=>({source,...item})));
-        log("collector_source_scanned",{source,inserted:Number(result?.inserted||0),checked:Number(result?.checked||0),pages:Number(result?.pages||0)});
+        if(entry.type==="rss") {
+          const result=await collectRssSource(entry.value);
+          scanned.push(source);checked++;inserted+=Number(result.inserted||0);fetched+=Number(result.fetched||0);pages++;
+          log("collector_source_scanned",{source,type:"rss",fetched:Number(result.fetched||0),inserted:Number(result.inserted||0),checked:1,pages:1});
+        } else {
+          const result=await collectSources({...config,sources:[entry.value]});
+          scanned.push(source);checked+=Number(result?.checked||0);inserted+=Number(result?.inserted||0);
+          fetched+=Number(result?.postsFetched||0);pages+=Number(result?.pages||0);
+          if(Array.isArray(result?.failed))failures.push(...result.failed.map(item=>({source,...item})));
+          log("collector_source_scanned",{source,type:"telegram",fetched:Number(result?.postsFetched||0),inserted:Number(result?.inserted||0),checked:Number(result?.checked||0),pages:Number(result?.pages||0)});
+        }
       } catch(error) {
         const message=String(error.message||error).slice(0,180);
         failures.push({source,error:message});
         log("collector_source_failed",{source,error:message});
       }
-      cursor=(cursor+1)%sources.length;
+      cursor=(cursor+1)%allSources.length;
       await setRuntime("source_collection_cursor",String(cursor));
       if(Date.now()-startedAt>50_000) {
         log("collector_time_budget_reached",{elapsedMs:Date.now()-startedAt,scanned:scanned.length,sourceBudget});
         break;
       }
     }
-    const result={ok:true,scanned,sourceBudget,inserted,checked,pages,failed:failures,nextSource:sources[cursor],elapsedMs:Date.now()-startedAt};
+    const result={ok:true,scanned,sourceBudget,inserted,checked,fetched,pages,failed:failures,nextSource:allSources[cursor]?.key||null,elapsedMs:Date.now()-startedAt};
     log("collector_adaptive_sweep_complete",result);
-    await recordPipelineMetric("source_collection",{elapsedMs:result.elapsedMs,details:{sourceBudget,scanned:scanned.length,inserted,checked,pages,failed:failures.length}});
+    await recordPipelineMetric("source_collection",{elapsedMs:result.elapsedMs,details:{sourceBudget,scanned:scanned.length,inserted,checked,fetched,pages,failed:failures.length}});
     await setRuntime("worker_collector_last_success_at",new Date().toISOString());
     return result;
   } finally { await releaseLock(); }
 }
+function adaptiveAiPassBudget
 function adaptiveAiPassBudget(backlog,oldestAgeSeconds) {
   const depth=Math.max(0,Number(backlog)||0),age=Math.max(0,Number(oldestAgeSeconds)||0);
   const pressure=depth+Math.min(24,Math.floor(age/60)*2);
@@ -3608,5 +3709,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
-export { normalizeAiResult, normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, imageGeoCountrySet, imageHasGeographicConflict, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
+export { normalizeAiResult, parseRssFeed, rssSourceDescriptor, normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, imageGeoCountrySet, imageHasGeographicConflict, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
