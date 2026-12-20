@@ -817,49 +817,98 @@ function isNonRussianEditorialItem(item) {
     return latin.length>=field.min&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
   });
 }
-function normalizeNewsTopic(value,headline="",summary="") {
-  const content=(String(headline||"")+" "+String(summary||"")).toLowerCase().replace(/ё/g,"е");
-  const proposed=String(value||"").toLowerCase().replace(/ё/g,"е");
-  if(/метро|метрополитен|subway|underground/i.test(content)&&/правил|провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(content)) return "Транспорт";
-  if(/домашн.{0,14}насил|сексуальн.{0,12}насил|обвинил.{0,50}(?:насил|напад)|прокуратур.{0,50}обвини|уголовн.{0,12}дел|приговор|судебн.{0,12}иск/.test(content)) return "Право и суды";
-  if(/грипп|орви|симптом.{0,24}(?:болезн|заболеван|инфекц)|вирусолог|эпидем|вакцин|инфекционн.{0,12}заболеван|медицинск.{0,12}помощ/.test(content)) return "Здоровье";
-  if(/сокращ.{0,24}рабоч.{0,12}дн|рабоч.{0,12}дн.{0,24}сокращ|шестидневн.{0,12}недел|выходн.{0,12}дн|рабоч.{0,12}недел/.test(content)) return "Общество";
-  if(/спорт|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол|матч.{0,18}(?:чемпионат|турнир)|чемпионат.{0,18}(?:мира|россии|европы)/.test(content)) return "Спорт";
-  if(/пожар|fire|авари[яи]|accident|incident|происшеств|дтп|взрыв|эвакуац|rescue|спасател|криминал/.test(content)) return "Происшествия";
-  if(/искусственн.{0,8}интеллект|\bии\b|\bai\b|openai|anthropic|deepmind|нейросет|машинн.{0,10}обучен|кибератак|хакер|уязвимост.{0,20}(?:программ|приложен|систем)/.test(content)) return "Наука и технологии";
-  if(/протест|митинг|демонстрац|забастов|protest|demonstration|rally/.test(content)) {
-    return /правительств|премьер|министр|парламент|президент|выбор|government|prime minister|parliament|election/.test(content)?"Политика":"Общество";
-  }
-  if(/наук|science|технолог|technolog|исследован|космос|astronomy/.test(content)) return "Наука и технологии";
-  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним|налог|ндфл|биржев.{0,10}акци|акци.{0,18}(?:компан|эмитент|котиров|инвест|стоим|рост|паден)|доход.{0,14}(?:евро|рубл|доллар)/.test(content)) return "Экономика и бизнес";
-  if(/культур|culture|music|музык|кино|film|театр|искусств|литератур/.test(content)) return "Культура";
-  if(/образован|education|школ|университет|студент|экзамен|егэ/.test(content)) return "Образование";
-  if(/здоров|health|медицин|hospital|врач|лекарств|болезн|заболеван/.test(content)) return "Здоровье";
-  if(/транспорт|transport|авиац|airport|аэропорт|железнодорож|railway|поезд|автобус|метро/.test(content)) return "Транспорт";
-  if(/погод|weather|климат|температур|шторм|ураган|снегопад|наводнен/.test(content)) return "Погода";
-  if(/право|law|court|суд|закон|законопроект|прокуратур|следств|арест|приговор|обвинен/.test(content)) return "Право и суды";
-  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(content)) return "Политика";
-  if(/общество|society|обществен|жител|миграц|мигрант|пенси|труд|работник|жкх|коммунал|социал/.test(content)) return "Общество";
-  if(/спорт|sport|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол/.test(proposed)) return "Спорт";
-  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(proposed)) return "Политика";
-  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним/.test(proposed)) return "Экономика и бизнес";
-  if(/образован|education|школ|университет|студент|экзамен/.test(proposed)) return "Образование";
-  if(/культур|culture|music|музык|кино|film|театр|искусств|литератур/.test(proposed)) return "Культура";
-  if(/здоров|health|медицин|hospital|врач|лекарств|эпидем/.test(proposed)) return "Здоровье";
-  if(/право|law|court|суд|закон|прокуратур|следств|арест|приговор/.test(proposed)) return "Право и суды";
-  if(/происшеств|crime|криминал|пожар|авари|дтп|взрыв/.test(proposed)) return "Происшествия";
-  if(/транспорт|transport|airport|аэропорт|поезд|автобус|метро/.test(proposed)) return "Транспорт";
-  if(/погод|weather|климат|шторм|ураган|снег/.test(proposed)) return "Погода";
-  if(/общество|society|обществен|жител|миграц|пенси|труд|работник|социал/.test(proposed)) return "Общество";
-  const original=String(value||"").replace(/\s+/g," ").trim();
-  if(original&&/[А-Яа-яЁё]/.test(original)) return original.slice(0,48);
-  return "Новости";
+function normalizeNewsTopic(value,headline="",summary="",sourceBody="") {
+  const aliases=[
+    ["Происшествия",/происшеств|incident|emergency|crime|катастроф|пожар/i],
+    ["Политика",/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|военн|армия|оборона|войн|конфликт|санкц/i],
+    ["Экономика и бизнес",/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним|налог|финанс|банк|бирж/i],
+    ["Спорт",/спорт|sport|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол|турнир|чемпионат/i],
+    ["Культура",/культур|culture|music|музык|кино|film|театр|искусств|литератур|концерт|выставк/i],
+    ["Наука и технологии",/наук|science|технолог|technolog|исследован|космос|astronomy|искусственн.{0,8}интеллект|нейросет|кибер|хакер/i],
+    ["Транспорт",/транспорт|transport|авиац|airport|аэропорт|железнодорож|railway|поезд|автобус|трамвай|метро|вокзал|перевоз|проезд|маршрут/i],
+    ["Погода",/погод|weather|климат|температур|шторм|ураган|снегопад|наводнен|ливен/i],
+    ["Образование",/образован|education|школ|университет|студент|экзамен|егэ|учебн/i],
+    ["Здоровье",/здоров|health|медицин|hospital|врач|лекарств|болезн|заболеван|эпидем|вакцин/i],
+    ["Право и суды",/право|law|court|суд|закон|законопроект|прокуратур|следств|арест|приговор|обвинен/i],
+    ["Общество",/общество|society|обществен|жител|миграц|мигрант|пенси|труд|работник|жкх|коммунал|социал/i]
+  ];
+  const canonical=value=>{
+    const raw=String(value||"").trim().toLocaleLowerCase("ru-RU").replace(/ё/g,"е");
+    if(!raw)return "";
+    const exact={
+      "incident":"Происшествия","incidents":"Происшествия","происшествия":"Происшествия",
+      "politics":"Политика","political":"Политика","политика":"Политика",
+      "economy":"Экономика и бизнес","business":"Экономика и бизнес","экономика":"Экономика и бизнес","экономика и бизнес":"Экономика и бизнес",
+      "sport":"Спорт","sports":"Спорт","спорт":"Спорт","culture":"Культура","культура":"Культура",
+      "science":"Наука и технологии","technology":"Наука и технологии","наука":"Наука и технологии","наука и технологии":"Наука и технологии",
+      "transport":"Транспорт","транспорт":"Транспорт","weather":"Погода","погода":"Погода",
+      "education":"Образование","образование":"Образование","health":"Здоровье","здоровье":"Здоровье",
+      "law":"Право и суды","justice":"Право и суды","право и суды":"Право и суды","society":"Общество","общество":"Общество"
+    };
+    if(exact[raw])return exact[raw];
+    return aliases.find(([topic,pattern])=>pattern.test(raw))?.[0]||"";
+  };
+  const proposed=canonical(value);
+  const fields=[
+    {text:String(headline||""),weight:4},
+    {text:String(summary||""),weight:2},
+    {text:String(sourceBody||"").slice(0,2400),weight:0.5}
+  ].map(field=>({...field,text:field.text.toLocaleLowerCase("ru-RU").replace(/ё/g,"е")}));
+  const scores=aliases.map(([topic,pattern])=>({
+    topic,score:fields.reduce((total,field)=>total+(pattern.test(field.text)?field.weight:0),0)
+  })).sort((a,b)=>b.score-a.score);
+  const best=scores[0],proposedScore=scores.find(item=>item.topic===proposed)?.score||0;
+  if(proposed&&(!best||best.topic===proposed||best.score<proposedScore+2.5))return proposed;
+  if(best&&best.score>=3)return best.topic;
+  return proposed||"Новости";
 }
+
+function confidenceValue(value,fallback=0.65) {
+  let number=Number(value);
+  if(!Number.isFinite(number))number=fallback;
+  if(number>1&&number<=100)number/=100;
+  return Math.max(0,Math.min(1,number));
+}
+function normalizeEventEntities(raw) {
+  const source=raw&&typeof raw==="object"&&!Array.isArray(raw)?raw:{};
+  const normalizeList=value=>{
+    const values=Array.isArray(value)?value:typeof value==="string"?value.split(/[,;|]/):[];
+    return [...new Set(values.map(item=>String(item||"").replace(/\s+/g," ").trim()).filter(item=>item.length>=2&&item.length<=100))].slice(0,12);
+  };
+  return {
+    people:normalizeList(source.people||source.persons),
+    organizations:normalizeList(source.organizations||source.orgs),
+    locations:normalizeList(source.locations||source.places),
+    objects:normalizeList(source.objects||source.subjects)
+  };
+}
+function normalizeEventDate(value) {
+  const raw=String(value||"").trim();
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(raw))return null;
+  const date=new Date(raw+"T00:00:00.000Z");
+  return Number.isNaN(date.getTime())||date.toISOString().slice(0,10)!==raw?null:raw;
+}
+function buildEventFingerprint(event) {
+  const confidence=confidenceValue(event?.event_confidence,0);
+  const title=String(event?.event_title||"").trim();
+  const action=String(event?.event_action||"").trim();
+  const type=String(event?.event_type||"").trim().toLowerCase();
+  const place=String(event?.event_place||"").trim().toLowerCase();
+  const entities=normalizeEventEntities(event?.event_entities);
+  const named=[...entities.people,...entities.organizations,...entities.locations].map(value=>value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim()).filter(Boolean).sort();
+  const meaningful=[...new Set([...meaningfulWords(title),...meaningfulWords(action)].filter(word=>word.length>=4))].sort();
+  if(confidence<0.58||meaningful.length<3||(!named.length&&!place))return null;
+  const date=normalizeEventDate(event?.event_date)||"";
+  const parts=[type,place,date,named.join(","),meaningful.slice(0,14).join(",")].filter(Boolean);
+  if(parts.length<3)return null;
+  return createHash("sha256").update(parts.join("|")).digest("hex").slice(0,48);
+}
+
 function analysisPrompt(posts) {
   return [
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
     "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Сохраняй написание имён, официальных названий, брендов и общепринятых аббревиатур, но весь остальной текст должен быть русским. Не добавляй и не меняй факты.",
-    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean). Не пропускай id.",
+    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean), event_title, event_type, event_action, event_place, event_date (YYYY-MM-DD или null), event_entities (объект с массивами people, organizations, locations, objects), event_confidence (0..1), classification_confidence (0..1), editorial_confidence (0..1). Не пропускай id.",
     "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов. headline и summary обязательны для каждой публикуемой новости: не оставляй их пустыми и не используй заглушки «Новостное сообщение» или «Без заголовка». Если из источника нельзя составить конкретный заголовок и содержательную сводку, выставь should_publish=false и is_news=false.",
     "ДЛИНА: summary — обычно одно короткое предложение на 110-220 символов, максимум 280. Для сложного события допустимы два предложения, но не ради объёма. Сразу сообщай суть и 1-2 важные детали. Убирай предысторию, повторы заголовка и общие фразы. why_it_matters — необязательная дополнительная мысль до 95 символов; оставляй пустым, если она ничего нового не добавляет.",
     "САМОЕ ВАЖНОЕ: заголовок не является содержанием новости. summary обязан раскрыть сам факт и ответить на главный вопрос заголовка. Если заголовок спрашивает «сохранится ли», «что произошло», «почему» или «когда», в summary дай конкретный ответ из текста сообщения: прогноз, решение, результат, цифры, сроки, место, участников или последствия — если они есть в источнике. Не пиши «синоптик рассказал/прокомментировал», когда в источнике есть сам прогноз.",
@@ -868,7 +917,8 @@ function analysisPrompt(posts) {
     "НЕ ПИШИ: «В этой статье», «Что известно», «Почему это важно» как повторяющиеся рубрики, длинные лиды, выводы от себя, риторические вопросы, канцелярит и клише вроде «ситуация продолжает развиваться», если источник этого не сообщает. Не превращай каждую новость в одинаковую карточку с одинаковыми оборотами.",
     "ТОЧНОСТЬ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. Слова чиновника, армии, ведомства или стороны конфликта обязательно атрибутируй как заявление этой стороны. Не пиши «подтверждено», если независимые источники в наборе не подтверждают одно событие.",
     "Это широкая лента новостей, а не лента внешней политики. Равномерно замечай локальные и общенациональные события: происшествия, транспорт, погоду, экономику, бизнес, рынок, общество, суды, образование, здоровье, науку, технологии, культуру и спорт, а также международные события. Не отдавай международной политике автоматический приоритет. Поле topic всегда пиши по-русски и выбирай одну короткую категорию: Происшествия, Политика, Экономика и бизнес, Спорт, Культура, Наука и технологии, Транспорт, Погода, Образование, Здоровье, Право и суды или Общество. Не делай topic равным стране или общему слову «Международные события», если есть конкретная тема. Не понижай значимость локального события только из-за масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
-    "ПРАВИЛО РУБРИКАЦИИ: материалы о правилах провоза или проноса багажа, ёлок и других предметов в метро, электричке, автобусе, трамвае или другом общественном транспорте всегда относятся к теме «Транспорт». Не ставь «Культура» лишь из-за упоминания ёлок, праздника или украшений. Категорию определяет предмет новости, а не случайное слово в заголовке."",
+    "ПРАВИЛО РУБРИКАЦИИ: выбирай рубрику по главному действию и предмету события. Сначала учитывай заголовок и первые содержательные предложения, затем контекст. Второстепенное упоминание праздника, профессии, страны, организации или отрасли не должно перетягивать классификацию. Не используй одно слово как достаточное основание. При неоднозначности снижай classification_confidence.",
+    "АНАЛИЗ СОБЫТИЯ: выделяй одно главное событие. event_title — короткая нейтральная формулировка; event_type — тип события; event_action — что конкретно произошло; event_place — место, только если оно известно; event_date — дата события, только если она есть в источнике. event_entities разделяй на people, organizations, locations и objects. Не подменяй участников источником публикации и не выводи неизвестную дату из времени публикации. Укажи три оценки от 0 до 1: event_confidence, classification_confidence и editorial_confidence. Низкая уверенность допустима, выдуманная уверенность — нет.",
     "Никогда не добавляй в headline, summary, why_it_matters или другие редакционные поля URL, адреса telegra.ph или graph.org и фразы со ссылками на Telegraph. Ссылку на исходную публикацию добавляет сам бот.",
     "Если несколько сообщений описывают одно событие, пометь повтор через duplicate_of, а у основного сообщения укажи число corroborating_sources. Перепечатки одного заявления не считай независимым подтверждением.",
     "importance 9-10 — исключительное событие для немедленного уведомления; не злоупотребляй срочностью. Важные локальные события обычно 3-7, крупные происшествия 5-9, мелкие бытовые происшествия 1-3.",
@@ -883,41 +933,22 @@ const STORY_DUPLICATE_GENERIC=new Set(["germany","росси","украин","е
 function storyTokenSet(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е"),result=new Set();
   for(let token of text.match(/[a-zа-я0-9]{2,}/g)||[]) {
-    if(token==="фрг"||token==="germany"||token==="german"||token.startsWith("герман")||token.startsWith("немец"))token="germany";
-    else if(token.startsWith("лжемед")||token.startsWith("фальшив"))token="fake_medics";
-    else if(token.startsWith("выезж")||token.startsWith("выезд")||token.startsWith("вызов")||token==="callout"||token==="callouts")token="callouts";
-    else if(token.startsWith("скор")||token==="ambulance"||token==="ambulances")token="ambulance";
-    else if(token.startsWith("свал")||token.startsWith("утилиз")||token.startsWith("списан")||token.startsWith("отход")||token==="scrap"||token==="discarded")token="discarded";
-    else if(token.startsWith("оборудован")||token.startsWith("техник")||token.startsWith("прибор")||token.startsWith("аппарат")||token==="equipment")token="equipment";
-    else if(token==="расследуют"||token.startsWith("расследован")||token.startsWith("расслед"))token="investigation";
-    else if(token.startsWith("катетер")||token==="физраствор")token="catheter";
-    else token=token.replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой|а|я|ы|и|е|у|ю|ь)$/u,"");
+    token=token.replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой|а|я|ы|и|е|у|ю|ь)$/u,"");
     if(token.length>=3&&!STORY_DUPLICATE_STOPWORDS.has(token))result.add(token);
   }
-  if(/лжемед|фальшив.{0,24}мед|поддельн.{0,18}мед|fake\\s+(?:medic|paramedic)/i.test(text)&&
-     /фрг|герман|немец|germany|german/i.test(text)&&
-     /скор|выезж|выезд|вызов|ambulance|paramedic/i.test(text)&&
-     /свал|утилиз|списан|отход|оборудован|техник|прибор|аппарат|equipment|scrap/i.test(text)) {
-    result.add("fake_medics_germany_ambulance_incident");
-  }
-  if(/поезд|железнодорож|train|railway/i.test(text)&&/пожар|возгоран|загорел|fire/i.test(text)&&/герман|фрг|germany/i.test(text)&&/\\b400\\b/.test(text))result.add("germany_train_fire_400");
-  if(/хусит|houthis/i.test(text)&&/сауд|saudi/i.test(text)&&/электростан|power\\s+station/i.test(text))result.add("houthis_saudi_powerplants");
-  if(/белгород|belgorod/i.test(text)&&/погиб|убит|killed/i.test(text)&&/(?:fpv|бпла|дрон|drone)/i.test(text)&&/автомобил|машин|car/i.test(text))result.add("belgorod_fpvd_car_fatality");
-  if(/непал|nepal/i.test(text)&&/миротворц|peacekeeper/i.test(text)&&/израил|israel/i.test(text)&&/сир|syria/i.test(text)&&/погиб|гибел|killed|dead/i.test(text))result.add("nepal_israel_syria_peacekeepers_attack");
-  if(/нетаньяху|netanyahu/i.test(text)&&/гади|эйзенкот|eisenkot/i.test(text)&&/тель.?авив|tel.?aviv/i.test(text)&&/митинг|протест|protest|rally/i.test(text))result.add("netanyahu_eisenkot_telaviv_rally");
   return result;
 }
+
 function storyLocationSet(value) {
-  const text=String(value||"").toLowerCase().replace(/ё/g,"е"),out=new Set();
-  const rules=[
-    [/белгород|belgorod/,"belgorod_region"],[/днр|донецк|donetsk/,"donetsk_region"],[/франц|france/,"france"],
-    [/сауд|saudi/,"saudi_arabia"],[/йемен|yemen/,"yemen"],[/герман|фрг|germany/,"germany"],
-    [/украин|ukraine/,"ukraine"],[/росси|russia/,"russia"],[/москв|moscow/,"moscow"],
-    [/петербург|saint petersburg/,"saint_petersburg"],[/израил|israel/,"israel"],[/иран|iran/,"iran"]
-  ];
-  for(const [pattern,place] of rules)if(pattern.test(text))out.add(place);
+  const parts=String(value||"").toLowerCase().replace(/ё/g,"е").split(/[,;|/]+/).map(part=>part.trim()).filter(Boolean);
+  const out=new Set();
+  for(const part of parts) {
+    const words=meaningfulWords(part).filter(word=>word.length>=4&&!STORY_DUPLICATE_GENERIC.has(word));
+    if(words.length)out.add(words.slice(0,4).join("_"));
+  }
   return out;
 }
+
 function storyOutcome(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е");
   const death=/погиб|погибш|убит|скончал|умер|killed|dead|fatalit/i.test(text);
@@ -956,6 +987,7 @@ function findDuplicateStory(post,candidates) {
   let best=null;
   for(const candidate of candidates) {
     if(String(candidate.id)===String(post.id))continue;
+    if(post.event_key&&candidate.event_key&&String(post.event_key)===String(candidate.event_key))return {id:candidate.id,score:100,reason:"same_event_fingerprint"};
     const otherTime=new Date(candidate.posted_at||0).getTime();
     if(Number.isFinite(postTime)&&Number.isFinite(otherTime)&&Math.abs(postTime-otherTime)>5*24*60*60*1000)continue;
     const otherUrl=normalizedStoryUrl(candidate.url);
@@ -968,8 +1000,6 @@ function findDuplicateStory(post,candidates) {
     const metricTypesOverlap=[...metricTypes].some(type=>otherMetricTypes.has(type));
     if(metricTypes.size&&otherMetricTypes.size&&!metricTypesOverlap) continue;
     const shared=storyOverlap(tokens,otherTokens);
-    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","belgorod_fpvd_car_fatality","nepal_israel_syria_peacekeepers_attack","netanyahu_eisenkot_telaviv_rally"];
-    if(specialTags.some(tag=>shared.shared.includes(tag)))return {id:candidate.id,score:100,reason:"same_specific_event"};
     if(locations.size&&otherLocations.size&&!locations.has([...otherLocations][0])&&![...locations].some(x=>otherLocations.has(x)))continue;
     if((outcome==="fatal_only"&&otherOutcome==="injury_only")||(outcome==="injury_only"&&otherOutcome==="fatal_only"))continue;
     const titleOverlap=storyOverlap(storyTokenSet(title),storyTokenSet(otherTitle));
@@ -990,7 +1020,7 @@ function findDuplicateStory(post,candidates) {
   return best;
 }
 async function pruneRecentDuplicates() {
-  const rows=await query("SELECT id,source,message_id,posted_at,status,headline,summary,text,url,regions FROM public.news_posts WHERE status IN ('new','queued','scheduled','urgent_pending','publishing','published') AND posted_at>=now()-interval '5 days' ORDER BY posted_at ASC,id ASC LIMIT 700");
+  const rows=await query("SELECT id,source,message_id,posted_at,status,headline,summary,text,url,regions,event_key,event_title,event_type,event_place,event_date,event_action,event_entities FROM public.news_posts WHERE status IN ('new','queued','scheduled','urgent_pending','publishing','published') AND posted_at>=now()-interval '5 days' ORDER BY posted_at ASC,id ASC LIMIT 900");
   const canonical=rows.filter(row=>row.status==="published"||row.status==="publishing");
   const pending=rows.filter(row=>row.status!=="published"&&row.status!=="publishing");
   let skipped=0;
