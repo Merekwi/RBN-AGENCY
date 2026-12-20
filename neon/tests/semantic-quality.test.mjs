@@ -1,0 +1,131 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  normalizeImageSearchQueries,
+  topicImageFallbackSpec,
+  buildExpandedImageQueries,
+  storyTokenSet,
+  findDuplicateStory,
+  isNonRussianEditorialItem,
+  imageCandidateScore,
+  imageFallbackCandidateScore
+} from "../index.mjs";
+
+test("image queries are normalized, deduplicated and reject CJK contamination", () => {
+  const values = normalizeImageSearchQueries([
+    "public holidays in Russia",
+    "public holidays in Russia",
+    "New Year holidays calendar Russia",
+    "разведывательного 航空公司"
+  ]);
+  assert.deepEqual(values, [
+    "public holidays in Russia",
+    "New Year holidays calendar Russia"
+  ]);
+});
+
+test("holiday stories generate broad country-level image searches", () => {
+  const post = {
+    headline: "В России объявили дополнительный нерабочий день на Новый год",
+    summary: "Дополнительный выходной включили в график новогодних праздников.",
+    topic: "Общество",
+    event_title: "Дополнительный выходной на Новый год",
+    event_type: "Изменение праздничного календаря",
+    event_action: "Дополнительный нерабочий день",
+    event_place: "Россия",
+    regions: ["Россия"]
+  };
+  const spec = topicImageFallbackSpec(post);
+  assert.ok(spec.terms.includes("holiday"));
+  assert.ok(spec.queries.some(query => /public holidays russia/i.test(query)));
+  const expanded = buildExpandedImageQueries(post, 8);
+  assert.ok(expanded.some(query => /public holidays russia/i.test(query)));
+  assert.ok(expanded.some(query => /new year holidays calendar russia/i.test(query)));
+});
+
+test("Russian inflections converge for event deduplication", () => {
+  const tokens = storyTokenSet("Крымский Крымского Крымскому мосту");
+  assert.ok(tokens.has("крым"));
+  assert.ok(tokens.has("мост"));
+});
+
+test("same event is detected across different headlines and source wording", () => {
+  const first = {
+    id: 1,
+    headline: "Украина атаковала Крымский мост",
+    summary: "После удара движение по мосту временно ограничили.",
+    event_title: "Атака на Крымский мост",
+    event_type: "Военное действие",
+    event_action: "Удар по Крымскому мосту",
+    event_place: "Крымский мост",
+    event_date: "2026-12-20",
+    event_entities: { people: [], organizations: ["Украина"], locations: ["Крым"], objects: ["Крымский мост"] },
+    posted_at: "2026-12-20T08:00:00.000Z",
+    url: "https://example.com/a"
+  };
+  const second = {
+    id: 2,
+    headline: "Атака по Крымскому мосту: движение остановлено",
+    summary: "Проезд по Крымскому мосту приостановили после удара.",
+    event_title: "Атака на Крымский мост",
+    event_type: "Военное действие",
+    event_action: "Удар по Крымскому мосту",
+    event_place: "Крымский мост",
+    event_date: "2026-12-20",
+    event_entities: { people: [], organizations: ["Украина"], locations: ["Крым"], objects: ["Крымский мост"] },
+    posted_at: "2026-12-20T08:04:00.000Z",
+    url: "https://example.com/b"
+  };
+  const duplicate = findDuplicateStory(second, [first]);
+  assert.equal(duplicate?.id, 1);
+});
+
+test("English placeholder event metadata is rejected", () => {
+  assert.equal(isNonRussianEditorialItem({
+    headline: "В России объявили дополнительный выходной день",
+    summary: "Власти уточнили график новогодних праздников и дату отдыха.",
+    topic: "Общество",
+    event_title: "Rapid AI Evolution",
+    event_type: "Technology Advancement",
+    event_action: "Government policy announcement",
+    event_place: "Global"
+  }), true);
+});
+
+test("irrelevant image metadata is rejected while a broad topical image can pass", () => {
+  const post = {
+    headline: "В России объявили дополнительный нерабочий день на Новый год",
+    summary: "Дополнительный выходной включили в календарь новогодних праздников.",
+    topic: "Общество",
+    event_title: "Дополнительный выходной на Новый год",
+    event_type: "Изменение праздничного календаря",
+    event_action: "Дополнительный нерабочий день",
+    event_place: "Россия",
+    regions: ["Россия"],
+    image_search_queries: [
+      "public holidays in Russia",
+      "New Year holidays calendar Russia",
+      "Russian public holiday calendar"
+    ],
+    event_entities: { people: [], organizations: [], locations: ["Россия"], objects: [] }
+  };
+  const relevantPage = {
+    title: "New Year public holiday celebrations in Russia",
+    categories: []
+  };
+  const relevantMetadata = {
+    ImageDescription: { value: "Public holidays and New Year celebration in Russia" }
+  };
+  const irrelevantPage = {
+    title: "Traffic jam on Raissa Okipnaya Street, Kyiv",
+    categories: []
+  };
+  const irrelevantMetadata = {
+    ImageDescription: { value: "Old city traffic congestion in Kyiv" }
+  };
+  assert.ok(imageCandidateScore(post, relevantPage, relevantMetadata));
+  assert.equal(imageCandidateScore(post, irrelevantPage, irrelevantMetadata), null);
+  assert.ok(imageFallbackCandidateScore(post, relevantPage, relevantMetadata));
+  assert.equal(imageFallbackCandidateScore(post, irrelevantPage, irrelevantMetadata), null);
+});
