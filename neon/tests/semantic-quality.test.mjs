@@ -94,6 +94,18 @@ test("English placeholder event metadata is rejected", () => {
   }), true);
 });
 
+test("short English event type labels are rejected", () => {
+  assert.equal(isNonRussianEditorialItem({
+    headline: "Россия в ноябре удвоила импорт китайских грузовиков",
+    summary: "Импорт китайских грузовиков в Россию заметно вырос по итогам ноября.",
+    topic: "Экономика",
+    event_title: "Рост импорта грузовиков из Китая",
+    event_type: "trade",
+    event_action: "Удвоение объёма поставок",
+    event_place: "Россия"
+  }), true);
+});
+
 test("image credit is one compact linked line with only provider and license code", () => {
   const caption = appendPhotoCredit(
     "News headline\n\nShort summary",
