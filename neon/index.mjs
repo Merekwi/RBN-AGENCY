@@ -785,20 +785,15 @@ async function setQuota(key,value) {
 }
 function kyruneModelOrder(task="news_analysis_editorial",preferredModel="") {
   const profiles={
-    news_analysis_editorial:[
-      "kyrune-mini-1.0-free","glm-5.3-flash","qwen-3.5-27b","deepseek-v4-flash-0731",
-      "minimax-m3.1-flash","kimi-k2.6","glm-5.3","deepseek-v3.2"
-    ],
-    event_verification:[
-      "deepseek-v3.2","kimi-k2.6","glm-5.3","deepseek-v4-flash-0731",
-      "qwen-3.5-27b","kyrune-mini-1.0-free"
-    ]
+    news_analysis_editorial:["kyrune-mini-1.0-free","glm-5.3-flash","glm-5.3","euryale-70b-v2.3","magnum-v4-70b-se"],
+    event_verification:["glm-5.3","glm-5.3-flash","euryale-70b-v2.3","magnum-v4-70b-se","kyrune-mini-1.0-free"]
   };
   const base=profiles[task]||profiles.news_analysis_editorial;
   const preferred=String(preferredModel||"").trim();
-  if(!preferred||preferred==="kyrune-mini-1.0-free")return [...base];
+  if(!preferred||!base.includes(preferred))return [...base];
   return [base[0],preferred,...base.slice(1).filter(model=>model!==preferred)];
 }
+
 function kyruneQuotaBucket(model) {
   return String(model||"")==="kyrune-mini-1.0-free"?"kyrune":"kyrune_base";
 }
@@ -823,25 +818,27 @@ function hasSubstantiveRiaBody(text) {
   const first=lines[0],rest=lines.slice(1).join(" ");
   return rest.length>=65&&!repeatsSourceHeadline(first,rest);
 }
+function containsCjkContamination(value) {
+  return /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/u.test(String(value||""));
+}
 function isNonRussianEditorialItem(item) {
   const fields=[
-    {value:item?.headline,min:18},
-    {value:item?.summary,min:35},
-    {value:item?.why_it_matters,min:25},
-    {value:item?.topic,min:7},
-    {value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:7},
-    {value:item?.claims,min:30},
-    {value:item?.uncertainties,min:30}
+    {value:item?.headline,min:18},{value:item?.summary,min:35},{value:item?.why_it_matters,min:25},
+    {value:item?.topic,min:7},{value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:7},
+    {value:item?.claims,min:30},{value:item?.uncertainties,min:30}
   ];
   return fields.some(field=>{
     const value=String(field.value||"");
+    if(containsCjkContamination(value))return true;
     const letters=value.match(/\p{L}/gu)||[];
-    if(letters.length<field.min) return false;
+    if(letters.length<field.min)return false;
     const cyrillic=value.match(/\p{Script=Cyrillic}/gu)||[];
     const latin=value.match(/\p{Script=Latin}/gu)||[];
     return latin.length>=field.min&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
   });
 }
+
+
 function normalizeNewsTopic(value,headline="",summary="",sourceBody="") {
   const aliases=[
     ["Происшествия",/происшеств|incident|emergency|crime|катастроф|пожар/i],
@@ -916,6 +913,26 @@ function normalizeEventDate(value) {
   const date=new Date(raw+"T00:00:00.000Z");
   return Number.isNaN(date.getTime())||date.toISOString().slice(0,10)!==raw?null:raw;
 }
+const RBN_SOURCE_TYPES=new Set(["official_primary","news_agency","media_report","social_media","repost_or_screenshot","unknown"]);
+const RBN_CLAIM_STATUSES=new Set(["reported_fact","attributed_claim","single_source_unverified","unclear"]);
+function hasAttributionMarker(value) {
+  return /\b(?:по данным|по информации|по словам|согласно|как заявил|как заявила|как заявили|заявил|заявила|заявили|утверждает|утверждают|сообщил|сообщила|сообщили|в заявлении|в публикации утверждается|как следует из заявления)\b/i.test(String(value||""));
+}
+function hasEditorialSourceAssessment(item={}) {
+  const sourceType=String(item.source_type||"").trim();
+  const claimStatus=String(item.claim_status||"").trim();
+  const attribution=String(item.source_attribution||"").trim();
+  if(!RBN_SOURCE_TYPES.has(sourceType)||!RBN_CLAIM_STATUSES.has(claimStatus))return false;
+  if(sourceType==="unknown"||!attribution||/^(?:unknown|неизвестно|не установлен|нет данных)$/i.test(attribution))return false;
+  if(claimStatus==="attributed_claim"&&!hasAttributionMarker(String(item.headline||"")+" "+String(item.summary||"")))return false;
+  return true;
+}
+function isAdministrativeTestContent(value) {
+  const text=String(value||"").replace(/\s+/g," ").trim();
+  if(!text)return false;
+  return /\b(?:тест(?:овый|овая|овое|овые|ирование)?|проверка)\b.{0,70}\b(?:закреп(?:ления|ить)?|публикац(?:ии|ию|ия)|отправк(?:и|а)|бота|канала|сообщения|работы|функции)\b/i.test(text)||
+    /\b(?:черновик|draft|test post|demo post|sample post|не публиковать|не для публикации)\b/i.test(text);
+}
 function hasStructuredEventData(item={}) {
   const entities=normalizeEventEntities(item.event_entities||item.entities);
   return Boolean(
@@ -945,22 +962,22 @@ function buildEventFingerprint(event) {
 function analysisPrompt(posts) {
   return [
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
-    "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Сохраняй написание имён, официальных названий, брендов и общепринятых аббревиатур, но весь остальной текст должен быть русским. Не добавляй и не меняй факты.",
-    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean), event_title, event_type, event_action, event_place, event_date (YYYY-MM-DD или null), event_entities (объект с массивами people, organizations, locations, objects), event_confidence (0..1), classification_confidence (0..1), editorial_confidence (0..1). Не пропускай id.",
+    "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Не допускай случайных китайских, японских, корейских и других иероглифов в русской фразе. Имена, бренды и официальные названия передавай принятым русским написанием или транслитерацией, а не вставкой исходных иероглифов. Не добавляй и не меняй факты.",
+    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean), event_title, event_type, event_action, event_place, event_date (YYYY-MM-DD или null), event_entities (объект с массивами people, organizations, locations, objects), event_confidence (0..1), classification_confidence (0..1), editorial_confidence (0..1), source_type (official_primary|news_agency|media_report|social_media|repost_or_screenshot|unknown), claim_status (reported_fact|attributed_claim|single_source_unverified|unclear), source_attribution (название источника или организации, если оно прямо указано), is_test_content (boolean). Не пропускай id.",
     "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов. headline и summary обязательны для каждой публикуемой новости: не оставляй их пустыми и не используй заглушки «Новостное сообщение» или «Без заголовка». Если из источника нельзя составить конкретный заголовок и содержательную сводку, выставь should_publish=false и is_news=false.",
     "ДЛИНА: summary — обычно одно короткое предложение на 110-220 символов, максимум 280. Для сложного события допустимы два предложения, но не ради объёма. Сразу сообщай суть и 1-2 важные детали. Убирай предысторию, повторы заголовка и общие фразы. why_it_matters — необязательная дополнительная мысль до 95 символов; оставляй пустым, если она ничего нового не добавляет.",
     "САМОЕ ВАЖНОЕ: заголовок не является содержанием новости. summary обязан раскрыть сам факт и ответить на главный вопрос заголовка. Если заголовок спрашивает «сохранится ли», «что произошло», «почему» или «когда», в summary дай конкретный ответ из текста сообщения: прогноз, решение, результат, цифры, сроки, место, участников или последствия — если они есть в источнике. Не пиши «синоптик рассказал/прокомментировал», когда в источнике есть сам прогноз.",
     "ПРОВЕРКА ПОЛНОТЫ: summary не должен повторять заголовок другими словами. Он должен добавлять минимум две конкретные детали из исходного текста. Если исходник содержит только заголовок или не даёт ответа на главный вопрос, не додумывай: выставь should_publish=false и is_news=false, чтобы не публиковать пустую карточку. Не заполняй пробелы общими фразами.",
     "why_it_matters оставляй пустым, если нет реального конкретного последствия. Запрещены автоматические выводы вроде «помогает планировать безопасность», «свидетельствует о напряжённости» и «может повлиять на ситуацию», если источник прямо не даёт основания для такого вывода.",
     "НЕ ПИШИ: «В этой статье», «Что известно», «Почему это важно» как повторяющиеся рубрики, длинные лиды, выводы от себя, риторические вопросы, канцелярит и клише вроде «ситуация продолжает развиваться», если источник этого не сообщает. Не превращай каждую новость в одинаковую карточку с одинаковыми оборотами.",
-    "ТОЧНОСТЬ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. Слова чиновника, армии, ведомства или стороны конфликта обязательно атрибутируй как заявление этой стороны. Не пиши «подтверждено», если независимые источники в наборе не подтверждают одно событие.",
+    "ТОЧНОСТЬ И ПЕРВОИСТОЧНИКИ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. source_type определяй по происхождению входного материала: официальный документ или первичное заявление, новостное агентство, СМИ, социальная публикация, перепост/скриншот без исходного контекста либо неизвестный источник. claim_status=reported_fact означает только, что событие описано данным источником, но не независимо подтверждено. claim_status=attributed_claim используй для утверждений конкретного лица или организации и обязательно назови их в headline/summary словами «заявил», «утверждает», «по данным» или аналогично. Если это неподтверждённое утверждение одного источника, выставляй single_source_unverified и не превращай его в установленный факт. Не называй заявление подтверждённым, если независимые источники или первичные документы не представлены во входных материалах. Для скриншотов и перепостов без ссылки на исходное заявление выставляй repost_or_screenshot и unclear. Если материал является тестом, черновиком, проверкой закрепления/бота/публикации или демонстрационным сообщением, выставляй is_test_content=true, is_news=false, should_publish=false.",
     "Это широкая лента новостей, а не лента внешней политики. Равномерно замечай локальные и общенациональные события: происшествия, транспорт, погоду, экономику, бизнес, рынок, общество, суды, образование, здоровье, науку, технологии, культуру и спорт, а также международные события. Не отдавай международной политике автоматический приоритет. Поле topic всегда пиши по-русски и выбирай одну короткую категорию: Происшествия, Политика, Экономика и бизнес, Спорт, Культура, Наука и технологии, Транспорт, Погода, Образование, Здоровье, Право и суды или Общество. Не делай topic равным стране или общему слову «Международные события», если есть конкретная тема. Не понижай значимость локального события только из-за масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
     "ПРАВИЛО РУБРИКАЦИИ: выбирай рубрику по главному действию и предмету события. Сначала учитывай заголовок и первые содержательные предложения, затем контекст. Второстепенное упоминание праздника, профессии, страны, организации или отрасли не должно перетягивать классификацию. Не используй одно слово как достаточное основание. При неоднозначности снижай classification_confidence.",
-    "АНАЛИЗ СОБЫТИЯ: выделяй одно главное событие. event_title — короткая нейтральная формулировка; event_type — тип события; event_action — что конкретно произошло; event_place — место, только если оно известно; event_date — дата события, только если она есть в источнике. event_entities разделяй на people, organizations, locations и objects. Не подменяй участников источником публикации и не выводи неизвестную дату из времени публикации. Укажи три оценки от 0 до 1: event_confidence, classification_confidence и editorial_confidence. Низкая уверенность допустима, выдуманная уверенность — нет.",
+    "АНАЛИЗ СОБЫТИЯ И ИЗОБРАЖЕНИЯ: выделяй одно главное событие. event_title — короткая нейтральная формулировка; event_type — тип события; event_action — что конкретно произошло; event_place — место, только если оно известно; event_date — дата события, только если она есть в источнике. event_entities разделяй на people, organizations, locations и objects. В objects заноси конкретные самолёты, суда, модели техники, здания, произведения и другие объекты, если они являются главным предметом заметки. Не подменяй объект страной, отраслью или общей темой. Не подменяй участников источником публикации и не выводи неизвестную дату из времени публикации. Укажи три оценки от 0 до 1: event_confidence, classification_confidence и editorial_confidence. Низкая уверенность допустима, выдуманная уверенность — нет.",
     "Никогда не добавляй в headline, summary, why_it_matters или другие редакционные поля URL, адреса telegra.ph или graph.org и фразы со ссылками на Telegraph. Ссылку на исходную публикацию добавляет сам бот.",
     "Если несколько сообщений описывают одно событие, пометь повтор через duplicate_of, а у основного сообщения укажи число corroborating_sources. Перепечатки одного заявления не считай независимым подтверждением.",
     "importance 9-10 — исключительное событие для немедленного уведомления; не злоупотребляй срочностью. Важные локальные события обычно 3-7, крупные происшествия 5-9, мелкие бытовые происшествия 1-3.",
-    "Технические поля claims и uncertainties заполняй кратко, не более 180 символов каждое. Ответ должен быть компактным и машинно-читаемым JSON.",
+    "Технические поля claims, uncertainties и source_attribution заполняй кратко, не более 180 символов каждое. source_attribution должен называть источник заявления, а не пересказывать его. Ответ должен быть компактным и машинно-читаемым JSON.",
     "Входные сообщения: "+JSON.stringify(posts),
   ].join("\n\n");
 }
@@ -1171,7 +1188,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     await setQuota(retryQuota.key,retryQuota.used+1);
     const retryMessages=[
       ...messages,
-      {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь его. Верни только один валидный JSON-объект с единственным верхнеуровневым ключом items и массивом объектов. Для каждого входного id верни ровно один объект со всеми полями схемы: id, is_news, importance, urgency, topic, regions, headline, summary, why_it_matters, certainty, claims, uncertainties, corroborating_sources, duplicate_of, should_publish, event_title, event_type, event_action, event_place, event_date, event_entities (people, organizations, locations, objects), event_confidence, classification_confidence, editorial_confidence. event_title, event_type и event_action обязательны, если публикация остаётся should_publish=true. Не пропускай id. Только JSON, без Markdown, пояснений и текста до или после него."}
+      {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь его. Верни только один валидный JSON-объект с единственным верхнеуровневым ключом items и массивом объектов. Для каждого входного id верни ровно один объект со всеми полями схемы: id, is_news, importance, urgency, topic, regions, headline, summary, why_it_matters, certainty, claims, uncertainties, corroborating_sources, duplicate_of, should_publish, event_title, event_type, event_action, event_place, event_date, event_entities (people, organizations, locations, objects), event_confidence, classification_confidence, editorial_confidence, source_type, claim_status, source_attribution, is_test_content. event_title, event_type, event_action, source_type, claim_status и source_attribution обязательны, если публикация остаётся should_publish=true. Не пропускай id. Только JSON, без Markdown, пояснений и текста до или после него."}
     ];
     const retryContent=await kyrunePoolChat(retryMessages,model);
     result=normalizeAiResult(retryContent,safePosts);
@@ -1185,7 +1202,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       const correctionMessages=[
         ...messages,
         {role:"assistant",content:JSON.stringify(result)},
-        {role:"user",content:"Исправь язык публикации. В перечисленных выше объектах items переведи на естественный русский язык все редакционные текстовые поля: headline, summary, why_it_matters, topic, regions, claims, uncertainties. Сохрани смысл и все факты. Не меняй id, is_news, importance, urgency, certainty, corroborating_sources, duplicate_of, should_publish и event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence, editorial_confidence. Верни полный JSON-объект со всеми исходными id, только JSON без Markdown и пояснений."}
+        {role:"user",content:"Исправь язык публикации. В перечисленных выше объектах items переведи на естественный русский язык все редакционные текстовые поля: headline, summary, why_it_matters, topic, regions, claims, uncertainties и source_attribution. Удали случайные иероглифы и не оставляй необъяснённые фрагменты на другом языке; имена и бренды передай по-русски. Сохрани смысл и все факты. Не меняй id, is_news, importance, urgency, certainty, corroborating_sources, duplicate_of, should_publish, is_test_content, source_type, claim_status, event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence и editorial_confidence. Верни полный JSON-объект со всеми исходными id, только JSON без Markdown и пояснений."}
       ];
       try {
         const correctedContent=provider==="kyrune"
@@ -1286,7 +1303,8 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
     const sourceFallback=deriveSourceEditorialFallback(post);
     const rawLanguageRejected=isNonRussianEditorialItem(item);
-    const sourceIsRussian=sourceFallbackIsRussian(sourceFallback.headline+" "+sourceFallback.summary);
+    const sourceFallbackText=sourceFallback.headline+" "+sourceFallback.summary;
+    const sourceIsRussian=sourceFallbackIsRussian(sourceFallbackText)&&!containsCjkContamination(sourceFallbackText);
     const languageFallback=rawLanguageRejected&&sourceIsRussian&&sourceFallback.headline.length>=18&&sourceFallback.summary.length>=65;
     const languageRejected=rawLanguageRejected&&!languageFallback;
     const isNews=item.is_news===true&&item.should_publish!==false&&!languageRejected;
