@@ -1068,6 +1068,29 @@ function hasStructuredEventData(item={}) {
       String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
   );
 }
+function completeEventStructure(item={},headline="",summary="",regions="") {
+  const entities=normalizeEventEntities(item.event_entities||item.entities);
+  const regionValues=(Array.isArray(regions)?regions:String(regions||item.regions||"").split(/[,;|]/))
+    .map(value=>String(value||"").replace(/\s+/g," ").trim())
+    .filter(value=>value.length>=2&&!/^(?:global|worldwide|international|мир|международн(?:ый|ая|ое|ые))$/i.test(value));
+  const recoveredLocations=!entities.locations.length&&regionValues.length>0;
+  if(recoveredLocations)entities.locations=regionValues.slice(0,8);
+  const result={
+    ...item,
+    event_title:String(item.event_title||item.title||headline||"").trim(),
+    event_type:String(item.event_type||item.type||item.topic||"").trim(),
+    event_action:String(item.event_action||item.main_action||summary||"").trim(),
+    event_place:String(item.event_place||item.place||"").trim(),
+    event_entities:entities
+  };
+  return {
+    item:result,
+    recovered:!String(item.event_title||"").trim()||
+      !String(item.event_type||item.type||"").trim()||
+      !String(item.event_action||item.main_action||"").trim()||recoveredLocations,
+    recoveredLocations
+  };
+}
 function buildEventFingerprint(event) {
   const confidence=confidenceValue(event?.event_confidence,0);
   const title=String(event?.event_title||"").trim();
@@ -1508,11 +1531,18 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       (!sourceAttribution||!hasAttributionMarker(editorialHeadline+" "+editorialSummary));
     const unverifiedClaim=claimStatus==="single_source_unverified"||claimStatus==="unclear"||
       sourceType==="unknown"||(["social_media","repost_or_screenshot"].includes(sourceType)&&!sourceAttribution);
-    const rawEventEntities=normalizeEventEntities(item.event_entities||item.entities);
-    const hasEventStructure=hasStructuredEventData(item);
+    const eventCompletion=completeEventStructure(item,editorialHeadline,editorialSummary,regions);
+    const eventItem=eventCompletion.item;
+    const rawEventEntities=normalizeEventEntities(eventItem.event_entities);
+    const hasEventStructure=hasStructuredEventData(eventItem);
     const eventConfidence=hasEventStructure
       ? confidenceValue(item.event_confidence,fallbackConfidence)
       : Math.min(confidenceValue(item.event_confidence,fallbackConfidence),0.42);
+    if(eventCompletion.recovered)log("event_structure_completed_from_editorial_fields",{
+      postId:Number(post.id),recoveredLocations:eventCompletion.recoveredLocations,
+      eventConfidenceProvided:item.event_confidence!==undefined&&item.event_confidence!==null&&item.event_confidence!=="",
+      hasEventStructure,eventConfidence
+    });
     const classificationConfidence=confidenceValue(item.classification_confidence,fallbackConfidence);
     const editorialConfidence=confidenceValue(item.editorial_confidence,fallbackConfidence);
     const lowConfidence=!hasEventStructure||!sourceAssessmentComplete||eventConfidence<0.55||classificationConfidence<0.55||editorialConfidence<0.55;
@@ -1524,10 +1554,10 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     if(editorialRejected)log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,lowConfidence,eventConfidence,classificationConfidence,editorialConfidence,sourceType,claimStatus,sourceAssessmentComplete,testContent,unverifiedClaim,claimAttributionMissing,summaryLength:editorialSummary.length});
     const verificationStatus=lowConfidence?"needs_review":Number(item.corroborating_sources)>1?"multi_source":"single_source";
     const eventEntities=rawEventEntities;
-    const eventTitle=String(item.event_title||editorialHeadline).trim().slice(0,240);
-    const eventType=String(item.event_type||item.topic||"").trim().slice(0,80);
-    const eventAction=String(item.event_action||item.main_action||editorialSummary).trim().slice(0,300);
-    const eventPlace=String(item.event_place||item.place||"").trim().slice(0,180);
+    const eventTitle=String(eventItem.event_title||editorialHeadline).trim().slice(0,240);
+    const eventType=String(eventItem.event_type||item.topic||"").trim().slice(0,80);
+    const eventAction=String(eventItem.event_action||editorialSummary).trim().slice(0,300);
+    const eventPlace=String(eventItem.event_place||"").trim().slice(0,180);
     const eventDate=normalizeEventDate(item.event_date);
     const eventOutcome=String(item.event_outcome||item.primary_outcome||"").trim().slice(0,240);
     const eventKey=buildEventFingerprint({
@@ -3707,5 +3737,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
-export { normalizeAiResult, parseRssFeed, rssSourceDescriptor, normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, imageGeoCountrySet, imageHasGeographicConflict, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
+export { normalizeAiResult, parseRssFeed, rssSourceDescriptor, normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, completeEventStructure, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, imageGeoCountrySet, imageHasGeographicConflict, buildExpandedImageQueries, appendPhotoCredit, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
