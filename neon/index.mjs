@@ -880,7 +880,10 @@ function normalizeNewsTopic(value,headline="",summary="",sourceBody="") {
     {text:String(sourceBody||"").slice(0,2400),weight:0.5}
   ].map(field=>({...field,text:field.text.toLocaleLowerCase("ru-RU").replace(/ё/g,"е")}));
   const scores=aliases.map(([topic,pattern])=>({
-    topic,score:fields.reduce((total,field)=>total+(pattern.test(field.text)?field.weight:0),0)
+    topic,score:fields.reduce((total,field)=>{
+      const matches=field.text.match(new RegExp(pattern.source,"giu"))||[];
+      return total+Math.min(3,matches.length)*field.weight;
+    },0)
   })).sort((a,b)=>b.score-a.score);
   const best=scores[0],proposedScore=scores.find(item=>item.topic===proposed)?.score||0;
   if(proposed&&(!best||best.topic===proposed||best.score<proposedScore+2.5))return proposed;
