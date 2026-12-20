@@ -9,7 +9,8 @@ import {
   findDuplicateStory,
   isNonRussianEditorialItem,
   imageCandidateScore,
-  imageFallbackCandidateScore
+  imageFallbackCandidateScore,
+  appendPhotoCredit
 } from "../index.mjs";
 
 test("image queries are normalized, deduplicated and reject CJK contamination", () => {
