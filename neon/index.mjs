@@ -1189,6 +1189,65 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       log("ai_russian_language_retry_skipped_quota",{provider,requested:languageIssues.length,used:latestQuota.used,limit:providerLimit});
     }
   }
+  // Low-confidence stories receive one independent second-model review before the final publication gate.
+  let secondaryReview={attempted:0,accepted:0,model:null};
+  if(provider==="kyrune") {
+    const currentById=new Map(result.items.map(item=>[Number(item.id),item]));
+    const fallbackByCertainty=item=>String(item?.certainty||"").toLowerCase()==="high"?0.86:
+      String(item?.certainty||"").toLowerCase()==="medium"?0.68:0.38;
+    const uncertain=safePosts.filter(post=>{
+      const item=currentById.get(Number(post.id))||{};
+      return Math.min(
+        confidenceValue(item.event_confidence,fallbackByCertainty(item)),
+        confidenceValue(item.classification_confidence,fallbackByCertainty(item)),
+        confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
+      )<0.55;
+    }).slice(0,4);
+    if(uncertain.length) {
+      const verifier=kyruneModelOrder("event_verification",model).find(candidate=>candidate!==model);
+      const reviewQuotaType=kyruneQuotaBucket(verifier);
+      const reviewQuota=await getQuota(reviewQuotaType);
+      const reviewLimit=reviewQuotaType==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:KYRUNE_BASE_MODEL_DAILY_LIMIT;
+      if(verifier&&reviewQuota.used<reviewLimit) {
+        const ids=new Set(uncertain.map(post=>Number(post.id)));
+        const preliminary=result.items.filter(item=>ids.has(Number(item.id)));
+        const reviewMessages=[
+          {role:"system",content:"Ты независимый выпускающий редактор и проверяющий событий. Не доверяй автоматически первому анализу. Сверяй все выводы только с исходным текстом. Если данных недостаточно, снижай уверенность и запрещай публикацию. Верни строго JSON."},
+          {role:"user",content:analysisPrompt(uncertain)},
+          {role:"assistant",content:JSON.stringify({items:preliminary})},
+          {role:"user",content:"Проведи независимую повторную проверку каждого материала. Проверь главное событие, участников, организацию, географию, дату, действие и основную рубрику. Найди противоречия и ошибки в первом анализе. Не соглашайся с ним без проверки. Верни для каждого id полный объект по исходной схеме, включая event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence и editorial_confidence. Повышай уверенность только при прямой опоре на исходный текст. Если событие неоднозначно или фактов недостаточно, выставь should_publish=false и certainty=low. Только JSON."}
+        ];
+        try {
+          await setQuota(reviewQuota.key,reviewQuota.used+1);
+          const reviewContent=await kyrunePoolChat(reviewMessages,verifier);
+          const reviewResult=normalizeAiResult(reviewContent,uncertain);
+          const reviewedById=new Map(reviewResult.items.map(item=>[Number(item.id),item]));
+          const merged=result.items.map(original=>{
+            const reviewed=reviewedById.get(Number(original.id));
+            if(!reviewed)return original;
+            const score=item=>(
+              confidenceValue(item.event_confidence,fallbackByCertainty(item))+
+              confidenceValue(item.classification_confidence,fallbackByCertainty(item))+
+              confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
+            )/3;
+            const improved=score(reviewed)>=score(original)+0.04;
+            if(improved)secondaryReview.accepted++;
+            return improved?reviewed:original;
+          });
+          result={...result,items:merged};
+          secondaryReview={...secondaryReview,attempted:uncertain.length,model:verifier};
+          log("ai_secondary_event_review_completed",{provider,model:verifier,attempted:uncertain.length,accepted:secondaryReview.accepted});
+        } catch(reviewError) {
+          secondaryReview={...secondaryReview,attempted:uncertain.length,model:verifier,error:String(reviewError.message||reviewError).slice(0,180)};
+          log("ai_secondary_event_review_failed",{provider,model:verifier,attempted:uncertain.length,error:String(reviewError.message||reviewError).slice(0,180)});
+        }
+      } else {
+        secondaryReview={attempted:uncertain.length,model:verifier||null,skipped:"no_alternate_model_quota"};
+        log("ai_secondary_event_review_skipped",{attempted:uncertain.length,verifier:verifier||null,quotaType:reviewQuotaType,used:reviewQuota.used,limit:reviewLimit});
+      }
+    }
+  }
+  await recordPipelineMetric("secondary_event_review",{provider,model:secondaryReview.model,details:secondaryReview});
   let analyzed=0;
   const byId=new Map(result.items.map(item=>[Number(item.id),item]));
   let confidenceTotal=0;
@@ -1217,7 +1276,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const eventConfidence=confidenceValue(item.event_confidence,fallbackConfidence);
     const classificationConfidence=confidenceValue(item.classification_confidence,eventConfidence);
     const editorialConfidence=confidenceValue(item.editorial_confidence,fallbackConfidence);
-    const lowConfidence=eventConfidence<0.35||classificationConfidence<0.35||editorialConfidence<0.35;
+    const lowConfidence=eventConfidence<0.55||classificationConfidence<0.55||editorialConfidence<0.55;
     const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak||lowConfidence;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
