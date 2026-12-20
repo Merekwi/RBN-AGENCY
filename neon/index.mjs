@@ -3160,4 +3160,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
+export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
