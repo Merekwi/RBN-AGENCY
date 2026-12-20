@@ -130,22 +130,22 @@ function stripHtml(value) {
   return decodeEntities(String(value||"").replace(/<br\s*\/?>/gi,"\n").replace(/<\/(?:p|div|li)>/gi,"\n").replace(/<[^>]*>/g,""))
     .replace(/\u00a0/g," ").replace(/[ \t]+\n/g,"\n").replace(/\n{3,}/g,"\n\n").trim();
 }
-function extractTelegramMedia(block) {
+function extractTelegramMedia(block,hasVideoPreview=false) {
   const source=String(block||"");
   const patterns = [
     /class="[^"]*tgme_widget_message_photo_wrap[^"]*"[^>]*style="[^"]*background-image:[ ]*url[(][ ]*['"]?(https?:[/][/][^)'"]+)/i,
-    /class="[^"]*tgme_widget_message_video_thumb[^"]*"[^>]*style="[^"]*background-image:[ ]*url[(][ ]*['"]?(https?:[/][/][^)'"]+)/i,
-    /class="[^"]*tgme_widget_message_link_preview[^"]*"[^>]*style="[^"]*background-image:[ ]*url[(][ ]*['"]?(https?:[/][/][^)'"]+)/i,
-    /<video[^>]*poster=['"](https?:[/][/][^'"]+)/i
+    ...(!hasVideoPreview?[/class="[^"]*tgme_widget_message_link_preview[^"]*"[^>]*style="[^"]*background-image:[ ]*url[(][ ]*['"]?(https?:[/][/][^)'"]+)/i]:[])
   ];
   for(const pattern of patterns) {
     const match=source.match(pattern);if(!match)continue;
     const candidate=decodeEntities(match[1]).trim();
     try{const parsed=new URL(candidate);if(parsed.protocol==="https:"&&candidate.length<1800)return candidate;}catch{}
   }
-  for(const match of source.matchAll(/<(?:img|source)\b[^>]*>/gi)) {
-    const tag=match[0],raw=htmlAttribute(tag,"src")||htmlAttribute(tag,"data-src")||htmlAttribute(tag,"data-original")||htmlAttribute(tag,"srcset").split(",")[0].trim().split(/\s+/)[0];
-    if(!raw)continue;
+  for(const match of source.matchAll(/<img\b[^>]*>/gi)) {
+    const tag=match[0],classes=htmlAttribute(tag,"class");
+    if(/video_thumb|link_preview|video/i.test(classes))continue;
+    const raw=htmlAttribute(tag,"src")||htmlAttribute(tag,"data-src")||htmlAttribute(tag,"data-original")||htmlAttribute(tag,"srcset").split(",")[0].trim().split(/\s+/)[0];
+    if(!raw||/\.(?:mp4|m4v|m3u8|webm)(?:[?#]|$)/i.test(raw))continue;
     try{const candidate=new URL(decodeEntities(raw),"https://t.me").toString(),parsed=new URL(candidate);if(parsed.protocol==="https:"&&candidate.length<1800&&!/(?:avatar|emoji|sticker|logo|favicon)/i.test(parsed.pathname))return candidate;}catch{}
   }
   return null;
@@ -246,7 +246,10 @@ function parseTelegramPosts(username, html) {
     const date = dm ? new Date(dm[1]) : new Date();
     const telegraphUrl=extractTelegraphArticleUrl(block);
     if(telegraphUrl) log("telegraph_article_link_detected",{source:username,messageId:id,articleUrl:telegraphUrl});
-    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block),video_url:extractTelegramVideo(block),video_urls:extractTelegramVideos(block),telegraph_url:telegraphUrl});
+    const videoUrls=extractTelegramVideos(block);
+    const hasVideoPreview=/class=["'][^"']*tgme_widget_message_video_thumb/i.test(block);
+    if(hasVideoPreview&&!videoUrls.length)log("telegram_video_preview_without_file",{source:username,messageId:id,action:"discard_preview"});
+    posts.push({source:username,source_title:sourceTitle(username),message_id:id,text:text.slice(0,12000),posted_at:Number.isNaN(date.getTime())?new Date().toISOString():date.toISOString(),url:"https://t.me/"+channelPart+"/"+id,media_url:extractTelegramMedia(block,hasVideoPreview),video_url:videoUrls[0]||null,video_urls:videoUrls,telegraph_url:telegraphUrl});
   }
   return posts.sort((a,b)=>a.message_id-b.message_id);
 }
