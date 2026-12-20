@@ -2187,6 +2187,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   try {mediaCaption=formatSingleMediaArticleCaption(post,urgent);}
   catch(error) {
     const message=await sendTelegram(botToken,targetChannel,fullText);
+    await safeSaveTelegramReceipt(post.id,message,"text_only_caption_limit");
     await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
     log("article_published_as_single_text_post",{postId:Number(post.id),reason:String(error.message||error).slice(0,160),messageId:message?.message_id||null});
     await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"media_caption_limit"}});
@@ -2197,6 +2198,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(sourceVideos.length) {
     try {
       const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,mediaCaption,videoArticleUrl);
+      await safeSaveTelegramReceipt(post.id,mediaMessages,"video_album");
       await safeSetArticleMediaMetadata(post.id,{source:post.telegraph_url?"Telegraph":"Source article",kind:"video",relevance:1});
       log("source_videos_published_as_single_article",{source:post.source,postId:Number(post.id),videoCount:mediaMessages.length,captionLength:mediaCaption.length});
       await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"video",source:post.telegraph_url?"Telegraph":"Source article",videoCount:mediaMessages.length}});
@@ -2206,7 +2208,8 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   const preferredPhotoUrl=post.telegraph_image_url||post.media_url;
   if(preferredPhotoUrl) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
+      const sourcePhotoMessage=await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
+      await safeSaveTelegramReceipt(post.id,sourcePhotoMessage,"source_photo");
       const mediaSource=post.telegraph_image_url?"Telegraph":"Source article";
       await safeSetArticleMediaMetadata(post.id,{source:mediaSource,kind:"original",relevance:0.9});
       log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),captionLength:mediaCaption.length});
@@ -2217,7 +2220,8 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   const openversePhoto=await findOpenverseNewsPhoto(post);
   if(openversePhoto) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
+      const openverseMessage=await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
+      await safeSaveTelegramReceipt(post.id,openverseMessage,"openverse_photo");
       await safeSetArticleMediaMetadata(post.id,{source:openversePhoto.provider,kind:"licensed_photo",relevance:openversePhoto.score});
       log("openverse_photo_published_as_single_article",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,captionLength:mediaCaption.length});
       await recordPipelineMetric("media_selected",{postId:post.id,score:openversePhoto.score,details:{kind:"openverse_photo",provider:openversePhoto.provider,license:openversePhoto.license}});
@@ -2227,7 +2231,8 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   const commonsPhoto=await findWikimediaNewsPhoto(post);
   if(commonsPhoto) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
+      const commonsMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
+      await safeSaveTelegramReceipt(post.id,commonsMessage,"wikimedia_photo");
       await safeSetArticleMediaMetadata(post.id,{source:"Wikimedia Commons",kind:"licensed_photo",relevance:commonsPhoto.score});
       log("wikimedia_photo_published_as_single_article",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,captionLength:mediaCaption.length});
       await recordPipelineMetric("media_selected",{postId:post.id,score:commonsPhoto.score,details:{kind:"wikimedia_photo",license:commonsPhoto.license,captureDate:commonsPhoto.captureDate}});
@@ -2242,7 +2247,8 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       if(generated?.bytes) {
         const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
         const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
-        await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
+        const generatedMessage=await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
+        await safeSaveTelegramReceipt(post.id,generatedMessage,"ai_illustration");
         await safeSetArticleMediaMetadata(post.id,{source:"Cloudflare AI",kind:"illustration",relevance:0.6});
         log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length,kind:"illustration_not_documentary_photo"});
         await recordPipelineMetric("media_selected",{postId:post.id,score:0.6,details:{kind:"ai_illustration",provider:"Cloudflare AI",documentary:false}});
@@ -2255,6 +2261,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
     }
   }else log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
   const message=await sendTelegram(botToken,targetChannel,fullText);
+  await safeSaveTelegramReceipt(post.id,message,"text_only_no_media");
   await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
   log("article_published_without_media",{source:post.source,postId:Number(post.id),topic:post.topic||null,messageId:message?.message_id||null,reason:"no_relevant_accessible_media"});
   await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"no_relevant_accessible_media"}});
@@ -2271,6 +2278,7 @@ async function claimPublicationSlot() {
   return rows.length>0;
 }
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
+  await reconcileTelegramPublicationReceipts();
   await pruneRecentDuplicates();
   const exists=await query("SELECT id FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 1");
   if(!exists.length)return 0;
@@ -2301,6 +2309,12 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     log("urgent_article_published",{postId:Number(post.id),headline:post.headline});
     return 1;
   } catch(error) {
+    if(await hasTelegramPublicationReceipt(post.id)) {
+      await reconcileTelegramPublicationReceipts();
+      await query("UPDATE public.news_posts SET status='published',published_at=COALESCE(published_at,published_message_at,now()) WHERE id=$1 AND status='publishing'",[post.id]);
+      log("urgent_publication_recovered_from_receipt",{postId:Number(post.id)});
+      return 1;
+    }
     await query("UPDATE public.news_posts SET status='urgent_pending' WHERE id=$1 AND status='publishing'",[post.id]);
     if(error.code==="NEWS_IMAGE_UNAVAILABLE") {
       log("urgent_article_waiting_for_image",{postId:Number(post.id),retryMinutes:Number(error.retryMinutes)||5});
@@ -2309,6 +2323,42 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     log("urgent_article_requeued",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
     throw error;
   }
+}
+function extractTelegramMessageIds(result) {
+  const values=Array.isArray(result)?result:[result];
+  return [...new Set(values.map(value=>Number(value?.message_id)).filter(value=>Number.isSafeInteger(value)&&value>0))];
+}
+async function safeSaveTelegramReceipt(postId,result,kind="unknown") {
+  const ids=extractTelegramMessageIds(result);
+  if(!ids.length)return [];
+  try {
+    await query(
+      "UPDATE public.news_posts SET telegram_message_ids=COALESCE(telegram_message_ids,'[]'::jsonb)||$2::jsonb,published_message_at=now() WHERE id=$1",
+      [postId,JSON.stringify(ids)]
+    );
+  } catch(error) {
+    log("telegram_publication_receipt_write_failed",{postId:Number(postId),kind,ids,error:String(error.message||error).slice(0,160)});
+  }
+  return ids;
+}
+async function hasTelegramPublicationReceipt(postId) {
+  try {
+    const rows=await query("SELECT COALESCE(jsonb_array_length(telegram_message_ids),0)::int AS message_count FROM public.news_posts WHERE id=$1",[postId]);
+    return Number(rows[0]?.message_count||0)>0;
+  } catch(error) {
+    log("telegram_publication_receipt_read_failed",{postId:Number(postId),error:String(error.message||error).slice(0,140)});
+    return false;
+  }
+}
+async function reconcileTelegramPublicationReceipts() {
+  const rows=await query(`
+    UPDATE public.news_posts
+    SET status='published',published_at=COALESCE(published_at,published_message_at,now())
+    WHERE status='publishing' AND COALESCE(jsonb_array_length(telegram_message_ids),0)>0
+    RETURNING id,telegram_message_ids
+  `);
+  if(rows.length)log("telegram_publication_receipts_reconciled",{count:rows.length,postIds:rows.map(row=>Number(row.id))});
+  return rows.length;
 }
 async function safeSetArticleMediaMetadata(postId,{source=null,kind="text_only",relevance=null}={}) {
   try {
@@ -2624,6 +2674,7 @@ async function scheduleQueuedPosts() {
 }
 
 async function runPublicationTick() {
+  await reconcileTelegramPublicationReceipts();
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
   const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel,credentials);
@@ -2659,6 +2710,12 @@ async function runPublicationTick() {
     log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline,batchPosition:1,batchSize:1,dueCount});
     return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,claimed:1};
   } catch(error) {
+    if(await hasTelegramPublicationReceipt(post.id)) {
+      await reconcileTelegramPublicationReceipts();
+      await query("UPDATE public.news_posts SET status='published',published_at=COALESCE(published_at,published_message_at,now()) WHERE id=$1 AND status='publishing'",[post.id]);
+      log("scheduled_publication_recovered_from_receipt",{postId:Number(post.id)});
+      return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,recoveredFromReceipt:true};
+    }
     const retryMinutes=error.code==="NEWS_IMAGE_UNAVAILABLE"?(Number(error.retryMinutes)||5):1;
     await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+make_interval(mins=>$2::double precision) WHERE id=$1 AND status='publishing'",[post.id,retryMinutes]);
     if(error.code==="NEWS_IMAGE_UNAVAILABLE") {
