@@ -1389,25 +1389,17 @@ function formatNews(post,urgent=false) {
   return formatEditorialArticle(post,urgent);
 }
 function formatSingleMediaArticleCaption(post,urgent=false) {
-  const candidate={...post,
-    headline:compactEditorialText(post.headline||"Новость",180),
-    summary:compactEditorialText(post.summary||post.text||"",520),
-    why_it_matters:compactEditorialText(post.why_it_matters||"",90),
-    regions:compactEditorialText(post.regions||"",45)
-  };
-  let caption=formatNews(candidate,urgent);
-  while(caption.length>1024&&candidate.summary.length>180) {
-    candidate.summary=compactEditorialText(candidate.summary,Math.max(180,candidate.summary.length-40));
-    caption=formatNews(candidate,urgent);
-  }
-  while(caption.length>1024&&candidate.why_it_matters) {
-    const nextLength=candidate.why_it_matters.length-30;
-    candidate.why_it_matters=nextLength>0?compactEditorialText(candidate.why_it_matters,nextLength):"";
-    caption=formatNews(candidate,urgent);
-  }
-  if(caption.length>1024)throw new Error("Cannot fit complete editorial caption into Telegram media limit");
+  const headline=String(post.headline||"Новость").replace(/\s+/g," ").trim();
+  const summary=String(post.summary||post.text||"").replace(/\s+/g," ").trim();
+  const why=String(post.why_it_matters||"").replace(/\s+/g," ").trim();
+  const regions=String(post.regions||"").replace(/\s+/g," ").trim();
+  if(headline.length>180||summary.length>320)throw new Error("Editorial media caption is too long; use one complete text-only post");
+  const candidate={...post,headline,summary,why_it_matters:why.length<=95?why:"",regions:regions.length<=55?regions:""};
+  const caption=formatNews(candidate,urgent);
+  if(caption.length>1024)throw new Error("Complete editorial caption exceeds Telegram's media limit; use one complete text-only post");
   return caption;
 }
+
 function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const headline=htmlEscape(compactEditorialText(post.headline||"Новость",400));
@@ -1545,13 +1537,8 @@ async function sendTelegramVideoGroup(botToken,chatId,videoUrls,caption,articleU
     else {
       try {sent=await sendTelegramVideoMediaGroup(botToken,chatId,batch,batchCaption);albumGroups++;}
       catch(albumError) {
-        if(/network error|after 3 attempts/i.test(String(albumError.message||albumError)))throw albumError;
-        log("telegram_video_album_fallback_to_single",{count:batch.length,error:String(albumError.message||albumError).slice(0,160)});
-        sent=[];
-        for(let index=0;index<batch.length;index++) {
-          try {sent.push(await sendTelegramVideoBytes(botToken,chatId,batch[index].bytes,index===0?batchCaption:""));}
-          catch(singleError){skipped++;log("telegram_video_single_fallback_failed",{index:batch[index].index,error:String(singleError.message||singleError).slice(0,150)});}
-        }
+        log("telegram_video_album_rejected",{count:batch.length,error:String(albumError.message||albumError).slice(0,180),action:"use_single_article_fallback"});
+        throw albumError;
       }
     }
     messages.push(...sent);
@@ -1846,7 +1833,10 @@ function transliterateImageText(value) {
 function buildExpandedImageQueries(post,limit=6) {
   const headline=String(post.headline||"");
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
-  const sourceText=headline+" "+topicText+" "+String(post.summary||post.text||"");
+  const entities=normalizeEventEntities(post.event_entities);
+  const entityText=[...entities.people,...entities.organizations,...entities.locations,...entities.objects].join(" ");
+  const eventText=[post.event_title,post.event_action,post.event_place,entityText].filter(Boolean).join(" ");
+  const sourceText=headline+" "+eventText+" "+topicText+" "+String(post.summary||post.text||"");
   const semantic=commonsSemanticTokens(sourceText);
   const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","missile","rocket","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration"]);
   const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","japan","tokyo","italy","rome","milan","spain","madrid","barcelona","kingdom","london","india","delhi","egypt","cairo","saudi","arabia","riyadh","emirates","dubai","canada","toronto","ottawa","brazil","australia","sydney"]);
@@ -1866,6 +1856,9 @@ function buildExpandedImageQueries(post,limit=6) {
     add([person.query,"portrait"]);
     add([person.query]);
   }
+  if(post.event_title)add([post.event_title,post.event_place||places[0]]);
+  if(post.event_action&&post.event_place)add([post.event_action,post.event_place]);
+  if(entityText&&events.length)add([entityText.split(" ").slice(0,3).join(" "),events[0],post.event_place||places[0]]);
   if(events.length&&places.length) add([events[0],places[0]]);
   if(events.length>1&&places.length) add([events[1],places[0]]);
   if(events.length&&concepts.length) add([events[0],concepts[0],places[0]]);
@@ -1880,94 +1873,79 @@ function buildExpandedImageQueries(post,limit=6) {
   return queries.slice(0,limit);
 }
 function imageCandidateScore(post,page,metadata) {
-  const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",10),...commonsSemanticTokens(post.headline||"")])].slice(0,18);
+  const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",12),...commonsSemanticTokens(post.headline||"")])].slice(0,20);
+  const eventEntities=normalizeEventEntities(post.event_entities);
+  const eventText=[post.event_title,post.event_action,post.event_place,...eventEntities.people,...eventEntities.organizations,...eventEntities.locations,...eventEntities.objects].filter(Boolean).join(" ");
+  const eventTokens=[...new Set([...imageSearchTokens(eventText,18),...commonsSemanticTokens(eventText)])].slice(0,22);
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
-  const topicTokens=[...new Set([...imageSearchTokens(topicText,10),...commonsSemanticTokens(topicText)])].slice(0,16);
+  const topicTokens=[...new Set([...imageSearchTokens(topicText,8),...commonsSemanticTokens(topicText)])].slice(0,12);
   const contextText=String(post.summary||post.text||"");
-  const contextTokens=[...new Set([...imageSearchTokens(contextText,14),...commonsSemanticTokens(contextText)])].slice(0,18);
-  const core=[...new Set([...headlineTokens,...topicTokens,...contextTokens])].slice(0,28);
-  if(core.length<2) return null;
+  const contextTokens=[...new Set([...imageSearchTokens(contextText,10),...commonsSemanticTokens(contextText)])].slice(0,14);
+  const core=[...new Set([...headlineTokens,...eventTokens,...contextTokens,...topicTokens])].slice(0,36);
+  if(core.length<2)return null;
   const description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const title=String(page.title||"").replace(/^File:/i,"");
   const metaText=title+" "+description+" "+categories;
-  const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
+  const candidateTokens=new Set([...imageSearchTokens(metaText,160),...commonsSemanticTokens(metaText)]);
   const matched=core.filter(token=>candidateTokens.has(token));
   const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
+  const eventMatched=eventTokens.filter(token=>candidateTokens.has(token));
   const person=primaryNamedImageSubject(post);
-  if(person&&!imageMetadataNamesPerson(metaText,person)) return null;
-  const headlineContext=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.topic||"");
-  const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(headlineContext);
-  const eventSpecific=[
-    [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/i,["missile","rocket","drone","uav","air defense"]],
-    [/пожар|возгоран|горел|лесн.*пожар/i,["fire","wildfire","firefighter","smoke"]],
-    [/наводнен|затоплен|паводок/i,["flood","flooding"]],
-    [/землетряс|сейсмич/i,["earthquake","seismic","quake"]],
-    [/дтп|дорожн|авари|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)|(?:столкнов).{0,40}(?:автомобил|машин|грузовик|автобус|поезд|мотоцикл)/i,["accident","crash","collision","traffic"]],
-    [/протест|митинг|демонстрац|забастов|столкнов.{0,40}(?:сторонник|силовик|участник)|сторонник.{0,40}силовик|силовик.{0,40}сторонник|схватк|стычк/i,["protest","demonstration","rally","riot","police","crowd","clash"]],
-    [/взрыв|взорвал/i,["explosion","explosive","blast"]],
-    [/кибератак|хакер|взлом|уязвимост/i,["cyberattack","hacking","cybersecurity"]],
-    [/танкер|корабл|судно|судов|паром/i,["ship","tanker","vessel","ferry","boat"]]
-  ];
-  const directEvidence=(title+" "+description).toLowerCase();
-  const policeVisual=/\b(?:police|polizei|checkpoint|barricade|security checkpoint|military police)\b|блокпост|полиц|оцеплен/i.test(directEvidence);
-  const policeStory=/полици|полицейск|силовик|жандарм|блокпост|оцеплен|police|polizei|checkpoint/i.test(headlineContext);
-  if(policeVisual&&!policeStory)return null;
-  const metroCarryStory=/метро|метрополитен|subway|underground/i.test(headlineContext)&&/провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(headlineContext);
-  if(metroCarryStory&&(policeVisual||!/\b(?:metro|subway|underground|railway|train|tram)\b|метро|метрополитен/i.test(directEvidence)))return null;
-  for(const [pattern,tokens] of eventSpecific) {
-    if(pattern.test(headlineContext)&&!tokens.some(token=>directEvidence.includes(token))) return null;
-  }
-  if(matched.length<2) return null;
-  if(headlineTokens.length>=2&&headlineMatched.length<1) return null;
-  if(sensitive&&headlineMatched.length<1) return null;
-  const coverage=matched.length/Math.min(core.length,8);
-  if(coverage<0.22) return null;
-  const personBonus=person?12:0;
+  if(person&&!imageMetadataNamesPerson(metaText,person))return null;
+  if(matched.length<2)return null;
+  if(headlineTokens.length>=2&&headlineMatched.length===0&&eventMatched.length===0)return null;
+  const denominator=Math.max(2,Math.min(core.length,10));
+  const coverage=matched.length/denominator;
+  if(coverage<0.2)return null;
   const headlineCoverage=headlineMatched.length/Math.max(1,headlineTokens.length);
-  const score=matched.length*3+headlineMatched.length*5+Math.round(coverage*14)+Math.round(headlineCoverage*8)+personBonus;
-  return {score,title,description};
+  const eventCoverage=eventMatched.length/Math.max(1,eventTokens.length);
+  const personBonus=person?12:0;
+  const score=matched.length*2.7+headlineMatched.length*5+eventMatched.length*4+
+    Math.round(coverage*16)+Math.round(headlineCoverage*8)+Math.round(eventCoverage*8)+personBonus;
+  return {score,title,description,headlineMatched:eventMatched.length+headlineMatched.length,matchedTerms:matched.slice(0,12)};
 }
 function topicImageFallbackSpec(post) {
   const topic=normalizeNewsTopic(post.topic,post.headline||"",post.summary||"");
-  const story=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.text||"");
-  if(topic==="Транспорт"&&/метро|метрополитен|subway|underground/i.test(story)&&/провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(story)) {
-    return {queries:["metro Christmas tree","subway Christmas tree","Christmas tree on metro train"],terms:["metro","subway","train","railway","christmas tree","fir tree","spruce"]};
-  }
-  if(topic==="Политика"&&/протест|митинг|демонстрац|столкнов|схватк|стычк|силовик|сторонник/i.test(story)) {
-    return {queries:["protest demonstration","police crowd"],terms:["protest","demonstration","riot","crowd","police","security forces","clash"]};
-  }
   const specs={
-    "Политика":{queries:["parliament","government building"],terms:["parliament","government building","national assembly","senate building","legislative building"]},
-    "Экономика и бизнес":{queries:["stock exchange","financial district"],terms:["financial district","stock exchange","business district","commercial building","office building","business office"]},
-    "Спорт":{queries:["football stadium","sports arena"],terms:["sports stadium","football stadium","sports arena","athletics stadium","basketball arena"]},
-    "Культура":{queries:["concert hall","museum"],terms:["concert hall","theatre","theater","museum","performing arts","art gallery"]},
-    "Наука и технологии":{queries:["laboratory","data center"],terms:["laboratory","research laboratory","data center","computer server","technology","science lab"]},
-    "Транспорт":{queries:["train station","metro station"],terms:["public transport","railway station","metro train","train station","subway","metro station"]},
-    "Погода":{queries:["winter snow","storm"],terms:["winter snow","storm","weather","flood","rainfall","snowfall"]},
-    "Образование":{queries:["university campus","school"],terms:["university campus","school classroom","lecture hall","education building","university building"]},
-    "Здоровье":{queries:["hospital","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center","hospital building"]},
-    "Право и суды":{queries:["courthouse","courtroom"],terms:["courthouse","court house","courtroom","justice","law court","court building"]},
-    "Происшествия":{queries:["police station","fire station"],terms:["emergency services","fire station","rescue service","police station","ambulance station"]},
+    "Политика":{queries:["parliament building","government meeting"],terms:["parliament","government building","national assembly","senate","government meeting","cabinet"]},
+    "Экономика и бизнес":{queries:["stock exchange trading floor","business district"],terms:["stock exchange","financial district","business district","trading floor","commercial building","company headquarters"]},
+    "Спорт":{queries:["sports stadium","sports arena"],terms:["sports stadium","football stadium","sports arena","athletics stadium","basketball arena","sports venue"]},
+    "Культура":{queries:["concert hall","museum exhibition"],terms:["concert hall","theatre","theater","museum","performing arts","art gallery","exhibition"]},
+    "Наука и технологии":{queries:["research laboratory","technology data center"],terms:["laboratory","research laboratory","data center","computer server","technology","science lab"]},
+    "Транспорт":{queries:["public transport","railway station"],terms:["public transport","railway station","metro train","train station","subway","bus station","airport terminal"]},
+    "Погода":{queries:["weather storm","winter snowfall"],terms:["storm","weather","flood","rainfall","snowfall","hurricane","weather station"]},
+    "Образование":{queries:["university campus","school classroom"],terms:["university campus","school classroom","lecture hall","education building","university building"]},
+    "Здоровье":{queries:["hospital exterior","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center","hospital building"]},
+    "Право и суды":{queries:["courthouse","courtroom"],terms:["courthouse","courtroom","law court","court building","justice building"]},
+    "Происшествия":{queries:["emergency services rescue","fire rescue"],terms:["emergency services","rescue service","firefighter","ambulance","emergency response","rescue vehicle"]},
     "Общество":{queries:["city street","public square"],terms:["public square","city street","urban community","pedestrian street","urban street"]}
   };
-  return specs[topic]||{queries:["city street","public square"],terms:["public square","public building","city street","urban street","public space"]};
+  return specs[topic]||{queries:[],terms:[]};
 }
+
 function imageFallbackCandidateScore(post,page,metadata) {
   const spec=topicImageFallbackSpec(post);
+  if(!spec.terms.length)return null;
   const title=String(page.title||"").replace(/^File:/i,"");
   const description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const metaText=(title+" "+description+" "+categories).toLowerCase().replace(/[_-]+/g," ");
   if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner|coat of arms|symbol)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(metaText))return null;
-  const story=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.text||"");
-  if(/\b(?:police|polizei|checkpoint|barricade|security checkpoint|military police)\b|блокпост|полиц|оцеплен/i.test(metaText)&&!/полици|полицейск|силовик|жандарм|блокпост|оцеплен|police|polizei|checkpoint/i.test(story))return null;
-  const matched=spec.terms.filter(term=>metaText.includes(term));
-  if(!matched.length)return null;
+  const entities=normalizeEventEntities(post.event_entities);
+  const story=[post.headline,post.event_title,post.event_action,post.event_place,post.summary,post.text,
+    ...entities.people,...entities.organizations,...entities.locations,...entities.objects].filter(Boolean).join(" ");
+  const storyTokens=new Set([...imageSearchTokens(story,30),...commonsSemanticTokens(story)]);
+  const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
+  const categoryMatches=spec.terms.filter(term=>metaText.includes(term));
+  const storyMatches=[...storyTokens].filter(token=>candidateTokens.has(token));
+  if(categoryMatches.length<2&&storyMatches.length<2)return null;
+  if(storyTokens.size>=4&&storyMatches.length<1)return null;
   const person=primaryNamedImageSubject(post);
-  if(person&&/\b(?:portrait|headshot|person|people)\b/i.test(metaText)&&!imageMetadataNamesPerson(metaText,person))return null;
-  return {score:18+matched.length*8,title,description,topicalFallback:true};
+  if(person&&!imageMetadataNamesPerson(metaText,person))return null;
+  return {score:12+categoryMatches.length*4+storyMatches.length*4,title,description,topicalFallback:true,matchedTerms:storyMatches.slice(0,12)};
 }
+
 async function findWikimediaNewsPhoto(post) {
   const fallbackSpec=topicImageFallbackSpec(post);
   const queries=[...new Set([...buildExpandedImageQueries(post,6),...fallbackSpec.queries])].slice(0,8);
@@ -2043,7 +2021,7 @@ async function findOpenverseNewsPhoto(post) {
     }
   } catch {}
   const fallbackSpec=topicImageFallbackSpec(post);
-  const queries=[...new Set([...buildExpandedImageQueries(post,3),...fallbackSpec.queries.slice(0,1)])].slice(0,4);
+  const queries=[...new Set([...buildExpandedImageQueries(post,5),...fallbackSpec.queries.slice(0,2)])].slice(0,6);
   if(!queries.length)return null;
   const byId=new Map();
   try {
@@ -2143,13 +2121,23 @@ function commonsPhotoCaption(post,photo,urgent=false) {
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
   const fullText=formatNews(post,urgent);
   if(fullText.length>4096)throw new Error("Article exceeds Telegram's 4096-character text limit; refusing to truncate it");
-  const mediaCaption=formatSingleMediaArticleCaption(post,urgent);
+  let mediaCaption;
+  try {mediaCaption=formatSingleMediaArticleCaption(post,urgent);}
+  catch(error) {
+    const message=await sendTelegram(botToken,targetChannel,fullText);
+    await query("UPDATE public.news_posts SET image_source=NULL,image_kind='text_only',image_relevance=NULL WHERE id=$1",[post.id]);
+    log("article_published_as_single_text_post",{postId:Number(post.id),reason:String(error.message||error).slice(0,160),messageId:message?.message_id||null});
+    await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"media_caption_limit"}});
+    return true;
+  }
   const videoArticleUrl=post.telegraph_url||post.url||"https://t.me";
   const sourceVideos=normalizeVideoUrlList(post.video_urls,post.video_url,videoArticleUrl);
   if(sourceVideos.length) {
     try {
       const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,mediaCaption,videoArticleUrl);
+      await query("UPDATE public.news_posts SET image_source=$2,image_kind='video',image_relevance=1 WHERE id=$1",[post.id,post.telegraph_url?"Telegraph":"Source article"]);
       log("source_videos_published_as_single_article",{source:post.source,postId:Number(post.id),videoCount:mediaMessages.length,captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"video",source:post.telegraph_url?"Telegraph":"Source article",videoCount:mediaMessages.length}});
       return true;
     } catch(error){log("source_video_group_failed",{source:post.source,postId:Number(post.id),videoCount:sourceVideos.length,error:String(error.message||error).slice(0,180)});}
   }
@@ -2157,7 +2145,10 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(preferredPhotoUrl) {
     try {
       await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
+      const mediaSource=post.telegraph_image_url?"Telegraph":"Source article";
+      await query("UPDATE public.news_posts SET image_source=$2,image_kind='original',image_relevance=1 WHERE id=$1",[post.id,mediaSource]);
       log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"original_photo",source:mediaSource}});
       return true;
     }catch(error){log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
   }
@@ -2165,7 +2156,9 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(openversePhoto) {
     try {
       await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
+      await query("UPDATE public.news_posts SET image_relevance=$2,image_source=$3,image_kind='licensed_photo' WHERE id=$1",[post.id,openversePhoto.score,openversePhoto.provider]);
       log("openverse_photo_published_as_single_article",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:openversePhoto.score,details:{kind:"openverse_photo",provider:openversePhoto.provider,license:openversePhoto.license}});
       return true;
     }catch(error){log("openverse_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
@@ -2173,7 +2166,9 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(commonsPhoto) {
     try {
       await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
+      await query("UPDATE public.news_posts SET image_relevance=$2,image_source='Wikimedia Commons',image_kind='licensed_photo' WHERE id=$1",[post.id,commonsPhoto.score]);
       log("wikimedia_photo_published_as_single_article",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:commonsPhoto.score,details:{kind:"wikimedia_photo",license:commonsPhoto.license,captureDate:commonsPhoto.captureDate}});
       return true;
     }catch(error){log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
@@ -2186,7 +2181,9 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
         const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
         const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
         await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
-        log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length});
+        await query("UPDATE public.news_posts SET image_relevance=0.6,image_source='Cloudflare AI',image_kind='illustration' WHERE id=$1",[post.id]);
+        log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length,kind:"illustration_not_documentary_photo"});
+        await recordPipelineMetric("media_selected",{postId:post.id,score:0.6,details:{kind:"ai_illustration",provider:"Cloudflare AI",documentary:false}});
         return true;
       }
     }catch(error) {
@@ -2195,13 +2192,11 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       else log("cloudflare_news_image_failed",{postId:Number(post.id),error:message});
     }
   }else log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
-  const retryAt=Date.now()+5*60*1000;
-  try {await setRuntime("image_retry_after_"+Number(post.id),String(retryAt));} catch {}
-  log("news_image_unavailable_requeued",{source:post.source,postId:Number(post.id),topic:post.topic||null,retryAt:new Date(retryAt).toISOString()});
-  const imageError=new Error("No suitable licensed image found; article held for retry instead of publishing without a photo");
-  imageError.code="NEWS_IMAGE_UNAVAILABLE";
-  imageError.retryMinutes=5;
-  throw imageError;
+  const message=await sendTelegram(botToken,targetChannel,fullText);
+  await query("UPDATE public.news_posts SET image_source=NULL,image_kind='text_only',image_relevance=NULL WHERE id=$1",[post.id]);
+  log("article_published_without_media",{source:post.source,postId:Number(post.id),topic:post.topic||null,messageId:message?.message_id||null,reason:"no_relevant_accessible_media"});
+  await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"no_relevant_accessible_media"}});
+  return true;
 }
 async function claimPublicationSlot() {
   const rows=await query(`
@@ -2256,6 +2251,17 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     throw error;
   }
 }
+async function recordPipelineMetric(stage,{postId=null,provider=null,model=null,elapsedMs=null,score=null,details={}}={}) {
+  try {
+    await query(
+      "INSERT INTO public.news_pipeline_metrics(post_id,stage,provider,model,elapsed_ms,score,details) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)",
+      [postId==null?null:Number(postId),String(stage||"unknown"),provider,model,elapsedMs==null?null:Math.max(0,Math.round(Number(elapsedMs)||0)),score==null?null:Number(score),JSON.stringify(details||{})]
+    );
+  } catch(error) {
+    log("pipeline_metric_write_failed",{stage,error:String(error.message||error).slice(0,140)});
+  }
+}
+
 async function getRuntime(key) {
   const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
   return rows.length?rows[0].value:null;
