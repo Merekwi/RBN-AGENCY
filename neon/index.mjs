@@ -916,6 +916,16 @@ function normalizeEventDate(value) {
   const date=new Date(raw+"T00:00:00.000Z");
   return Number.isNaN(date.getTime())||date.toISOString().slice(0,10)!==raw?null:raw;
 }
+function hasStructuredEventData(item={}) {
+  const entities=normalizeEventEntities(item.event_entities||item.entities);
+  return Boolean(
+    String(item.event_title||"").trim()&&
+    String(item.event_type||"").trim()&&
+    String(item.event_action||item.main_action||"").trim()&&
+    (entities.people.length+entities.organizations.length+entities.locations.length+entities.objects.length>0||
+      String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
+  );
+}
 function buildEventFingerprint(event) {
   const confidence=confidenceValue(event?.event_confidence,0);
   const title=String(event?.event_title||"").trim();
@@ -1213,15 +1223,8 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       String(item?.certainty||"").toLowerCase()==="medium"?0.68:0.38;
     const uncertain=safePosts.filter(post=>{
       const item=currentById.get(Number(post.id))||{};
-      const entities=normalizeEventEntities(item.event_entities||item.entities);
-      const hasEventStructure=Boolean(
-        String(item.event_title||"").trim()&&
-        String(item.event_type||"").trim()&&
-        String(item.event_action||item.main_action||"").trim()&&
-        (entities.people.length+entities.organizations.length+entities.locations.length+entities.objects.length>0||
-          String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
-      );
-      return !hasEventStructure||Math.min(
+      const complete=hasStructuredEventData(item);
+      return !complete||Math.min(
         confidenceValue(item.event_confidence,fallbackByCertainty(item)),
         confidenceValue(item.classification_confidence,fallbackByCertainty(item)),
         confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
@@ -1250,19 +1253,12 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
             const reviewed=reviewedById.get(Number(original.id));
             if(!reviewed)return original;
             const score=item=>{
-              const entities=normalizeEventEntities(item.event_entities||item.entities);
-              const complete=Boolean(
-                String(item.event_title||"").trim()&&
-                String(item.event_type||"").trim()&&
-                String(item.event_action||item.main_action||"").trim()&&
-                (entities.people.length+entities.organizations.length+entities.locations.length+entities.objects.length>0||
-                  String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
-              );
+              const complete=hasStructuredEventData(item);
               return (
                 confidenceValue(item.event_confidence,fallbackByCertainty(item))+
                 confidenceValue(item.classification_confidence,fallbackByCertainty(item))+
                 confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
-              )/3+(complete?0.2:0);
+              )/3+(complete?0.25:-0.25);
             };
             const improved=score(reviewed)>=score(original)+0.04;
             if(improved)secondaryReview.accepted++;
@@ -1308,13 +1304,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const fallbackConfidence=certainty==="high"?0.86:certainty==="medium"?0.68:0.38;
     const rawEventEntities=normalizeEventEntities(item.event_entities||item.entities);
-    const hasEventStructure=Boolean(
-      String(item.event_title||"").trim()&&
-      String(item.event_type||"").trim()&&
-      String(item.event_action||item.main_action||"").trim()&&
-      (rawEventEntities.people.length+rawEventEntities.organizations.length+rawEventEntities.locations.length+rawEventEntities.objects.length>0||
-        String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
-    );
+    const hasEventStructure=hasStructuredEventData(item);
     const eventConfidence=hasEventStructure
       ? confidenceValue(item.event_confidence,fallbackConfidence)
       : Math.min(confidenceValue(item.event_confidence,fallbackConfidence),0.42);
@@ -3314,5 +3304,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
-export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
+export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
