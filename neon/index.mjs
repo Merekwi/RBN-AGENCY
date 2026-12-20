@@ -774,6 +774,21 @@ function normalizeAiResult(content,posts) {
   }
   return {...(Array.isArray(parsed)?{}:parsed),items:normalized};
 }
+function normalizeImageSearchQueries(value) {
+  const raw=Array.isArray(value)?value:(typeof value==="string"?value.split(/[\n;|]+/):[]);
+  const output=[];
+  for(const entry of raw) {
+    const phrase=String(entry||"").replace(/[\u0000-\u001f]/g," ").replace(/\s+/g," ").trim().slice(0,110);
+    if(phrase.length<8||containsCjkContamination(phrase))continue;
+    const tokens=phrase.match(/[a-zа-яё0-9]{3,}/giu)||[];
+    if(new Set(tokens.map(token=>token.toLowerCase())).size<2)continue;
+    if(output.some(existing=>existing.toLowerCase()===phrase.toLowerCase()))continue;
+    output.push(phrase);
+    if(output.length>=7)break;
+  }
+  return output;
+}
+
 async function getQuota(provider="openrouter") {
   const prefix=provider==="kyrune"?"kyrune_pool_daily_":provider==="kyrune_base"?"kyrune_base_pool_daily_":"openrouter_daily_";
   const key=prefix+new Date().toISOString().slice(0,10);
@@ -825,7 +840,9 @@ function isNonRussianEditorialItem(item) {
   const fields=[
     {value:item?.headline,min:18},{value:item?.summary,min:35},{value:item?.why_it_matters,min:25},
     {value:item?.topic,min:7},{value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:7},
-    {value:item?.claims,min:30},{value:item?.uncertainties,min:30}
+    {value:item?.claims,min:30},{value:item?.uncertainties,min:30},
+    {value:item?.event_title,min:12},{value:item?.event_type,min:7},
+    {value:item?.event_action,min:16},{value:item?.event_place,min:4}
   ];
   return fields.some(field=>{
     const value=String(field.value||"");
@@ -966,7 +983,7 @@ function analysisPrompt(posts) {
   return [
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
     "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Не допускай случайных китайских, японских, корейских и других иероглифов в русской фразе. Имена, бренды и официальные названия передавай принятым русским написанием или транслитерацией, а не вставкой исходных иероглифов. Не добавляй и не меняй факты.",
-    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean), event_title, event_type, event_action, event_place, event_date (YYYY-MM-DD или null), event_entities (объект с массивами people, organizations, locations, objects), event_confidence (0..1), classification_confidence (0..1), editorial_confidence (0..1), source_type (official_primary|news_agency|media_report|social_media|repost_or_screenshot|unknown), claim_status (reported_fact|attributed_claim|single_source_unverified|unclear), source_attribution (название источника или организации, если оно прямо указано), is_test_content (boolean). Не пропускай id.",
+    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean), event_title, event_type, event_action, event_place, event_date (YYYY-MM-DD или null), event_entities (объект с массивами people, organizations, locations, objects), image_search_queries (массив из 3-5 коротких поисковых фраз для подходящего изображения), event_confidence (0..1), classification_confidence (0..1), editorial_confidence (0..1), source_type (official_primary|news_agency|media_report|social_media|repost_or_screenshot|unknown), claim_status (reported_fact|attributed_claim|single_source_unverified|unclear), source_attribution (название источника или организации, если оно прямо указано), is_test_content (boolean). Не пропускай id.",
     "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов. headline и summary обязательны для каждой публикуемой новости: не оставляй их пустыми и не используй заглушки «Новостное сообщение» или «Без заголовка». Если из источника нельзя составить конкретный заголовок и содержательную сводку, выставь should_publish=false и is_news=false.",
     "ДЛИНА: summary — обычно одно короткое предложение на 110-220 символов, максимум 280. Для сложного события допустимы два предложения, но не ради объёма. Сразу сообщай суть и 1-2 важные детали. Убирай предысторию, повторы заголовка и общие фразы. why_it_matters — необязательная дополнительная мысль до 95 символов; оставляй пустым, если она ничего нового не добавляет.",
     "САМОЕ ВАЖНОЕ: заголовок не является содержанием новости. summary обязан раскрыть сам факт и ответить на главный вопрос заголовка. Если заголовок спрашивает «сохранится ли», «что произошло», «почему» или «когда», в summary дай конкретный ответ из текста сообщения: прогноз, решение, результат, цифры, сроки, место, участников или последствия — если они есть в источнике. Не пиши «синоптик рассказал/прокомментировал», когда в источнике есть сам прогноз.",
@@ -976,7 +993,8 @@ function analysisPrompt(posts) {
     "ТОЧНОСТЬ И ПЕРВОИСТОЧНИКИ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. source_type определяй по происхождению входного материала: официальный документ или первичное заявление, новостное агентство, СМИ, социальная публикация, перепост/скриншот без исходного контекста либо неизвестный источник. claim_status=reported_fact означает только, что событие описано данным источником, но не независимо подтверждено. claim_status=attributed_claim используй для утверждений конкретного лица или организации и обязательно назови их в headline/summary словами «заявил», «утверждает», «по данным» или аналогично. Если это неподтверждённое утверждение одного источника, выставляй single_source_unverified и не превращай его в установленный факт. Не называй заявление подтверждённым, если независимые источники или первичные документы не представлены во входных материалах. Для скриншотов и перепостов без ссылки на исходное заявление выставляй repost_or_screenshot и unclear. Если материал является тестом, черновиком, проверкой закрепления/бота/публикации или демонстрационным сообщением, выставляй is_test_content=true, is_news=false, should_publish=false.",
     "Это широкая лента новостей, а не лента внешней политики. Равномерно замечай локальные и общенациональные события: происшествия, транспорт, погоду, экономику, бизнес, рынок, общество, суды, образование, здоровье, науку, технологии, культуру и спорт, а также международные события. Не отдавай международной политике автоматический приоритет. Поле topic всегда пиши по-русски и выбирай одну короткую категорию: Происшествия, Политика, Экономика и бизнес, Спорт, Культура, Наука и технологии, Транспорт, Погода, Образование, Здоровье, Право и суды или Общество. Не делай topic равным стране или общему слову «Международные события», если есть конкретная тема. Не понижай значимость локального события только из-за масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
     "ПРАВИЛО РУБРИКАЦИИ: выбирай рубрику по главному действию и предмету события. Сначала учитывай заголовок и первые содержательные предложения, затем контекст. Второстепенное упоминание праздника, профессии, страны, организации или отрасли не должно перетягивать классификацию. Не используй одно слово как достаточное основание. При неоднозначности снижай classification_confidence.",
-    "АНАЛИЗ СОБЫТИЯ И ИЗОБРАЖЕНИЯ: выделяй одно главное событие. event_title — короткая нейтральная формулировка; event_type — тип события; event_action — что конкретно произошло; event_place — место, только если оно известно; event_date — дата события, только если она есть в источнике. event_entities разделяй на people, organizations, locations и objects. В objects заноси конкретные самолёты, суда, модели техники, здания, произведения и другие объекты, если они являются главным предметом заметки. Не подменяй объект страной, отраслью или общей темой. Не подменяй участников источником публикации и не выводи неизвестную дату из времени публикации. Укажи три оценки от 0 до 1: event_confidence, classification_confidence и editorial_confidence. Низкая уверенность допустима, выдуманная уверенность — нет.",
+    "АНАЛИЗ СОБЫТИЯ И ИЗОБРАЖЕНИЯ: выделяй одно главное событие. event_title — короткая нейтральная формулировка; event_type — тип события; event_action — что конкретно произошло; event_place — место, только если оно известно; event_date — дата события, только если она есть в источнике. event_entities разделяй на people, organizations, locations и objects. В objects заноси конкретные самолёты, суда, модели техники, здания, произведения и другие объекты, если они являются главным предметом заметки. Не подменяй объект страной, отраслью или общей темой. Не подменяй участников источником публикации и не выводи неизвестную дату из времени публикации. Все event_title, event_type, event_action и event_place формулируй естественным русским языком; не используй английские заглушки вроде Global, Technology Advancement или Rapid AI Evolution. Если значение нельзя установить, оставь поле пустым или понизь уверенность. Укажи три оценки от 0 до 1: event_confidence, classification_confidence и editorial_confidence. Низкая уверенность допустима, выдуманная уверенность — нет.
+     "СЕМАНТИЧЕСКИЙ ПОИСК ИЗОБРАЖЕНИЯ: image_search_queries — 3-5 коротких фраз для поиска подходящей фотографии в открытых фотобанках. Не копируй заголовок дословно и не ищи только точную формулировку новости. Определи, что визуально изображает тему, затем предложи запросы разного масштаба: конкретный объект/персона или событие, его понятный класс/синоним и широкую визуальную тему с географией. Например, для сообщения о дополнительном выходном на Новый год в России подойдут public holidays in Russia, New Year holidays calendar Russia, Russian public holiday calendar, а не только точная фраза объявления. Для технического объекта добавляй общеупотребительный класс объекта и контекст, а не только модельный индекс. Поисковые фразы можно писать на английском для фотобанков. Не выдавай общую картинку за фото самого события и не придумывай сцену. Если визуально подходящую фотографию подобрать нельзя, верни пустой массив.",
     "Никогда не добавляй в headline, summary, why_it_matters или другие редакционные поля URL, адреса telegra.ph или graph.org и фразы со ссылками на Telegraph. Ссылку на исходную публикацию добавляет сам бот.",
     "Если несколько сообщений описывают одно событие, пометь повтор через duplicate_of, а у основного сообщения укажи число corroborating_sources. Перепечатки одного заявления не считай независимым подтверждением.",
     "importance 9-10 — исключительное событие для немедленного уведомления; не злоупотребляй срочностью. Важные локальные события обычно 3-7, крупные происшествия 5-9, мелкие бытовые происшествия 1-3.",
@@ -991,7 +1009,14 @@ const STORY_DUPLICATE_GENERIC=new Set(["житель","человек","груп
 function storyTokenSet(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е"),result=new Set();
   for(let token of text.match(/[a-zа-я0-9]{2,}/g)||[]) {
-    token=token.replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой|а|я|ы|и|е|у|ю|ь)$/u,"");
+    if(/^[а-я]+$/u.test(token)) {
+      token=token
+        .replace(/(?:ского|скому|скими|ских|ским|ская|скую|ское|ские|ской|ский)$/u,"")
+        .replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой)$/u,"")
+        .replace(/(?:ировавш|ировав|ировать|ыва|ива|уете|уешь|аете|аешь|яете|яешь|ают|яют|ят|ют|ут|ит|ет|ат|ала|яли|али|ило|или|ила|ал|ил|ла|ли|ло|л)$/u,"")
+        .replace(/(?:ова|ева|ыва|ива)$/u,"")
+        .replace(/(?:а|я|ы|и|е|у|ю|ь)$/u,"");
+    } else token=token.replace(/(?:ing|ed|es|s)$/i,"");
     if(token.length>=3&&!STORY_DUPLICATE_STOPWORDS.has(token))result.add(token);
   }
   return result;
@@ -1036,43 +1061,55 @@ function storyMetricTypes(value) {
   if(/доход|заработ|прибыл|выручк|бюджет|евро|доллар|рубл|income|revenue|profit/.test(text)) types.add("financial");
   return types;
 }
-function findDuplicateStory(post,candidates) {
-  const postTime=new Date(post.posted_at||0).getTime();
-  const title=String(post.headline||String(post.text||"").split(/\\r?\\n/)[0]||"").trim();
+function storyEventProfile(post={}) {
+  const entities=normalizeEventEntities(post.event_entities);
+  const title=String(post.headline||String(post.text||"").split(/\r?\n/)[0]||"").trim();
+  const eventTitle=String(post.event_title||"").trim(),action=String(post.event_action||"").trim();
+  const place=String(post.event_place||"").trim(),type=String(post.event_type||"").trim();
   const body=String(post.summary||post.text||"").slice(0,2500);
-  const combined=title+" "+body+" "+String(post.regions||"");
-  const tokens=storyTokenSet(combined),locations=storyLocationSet(post.regions||combined),outcome=storyOutcome(combined),postUrl=normalizedStoryUrl(post.url);
-  let best=null;
+  const locations=storyTokenSet([place,...entities.locations].join(" "));
+  const entitiesSet=storyTokenSet([...entities.people,...entities.organizations,...entities.objects].join(" "));
+  const eventTokens=storyTokenSet([eventTitle,type,action,place,...entities.people,...entities.organizations,...entities.locations,...entities.objects].join(" "));
+  const fullText=[title,eventTitle,type,action,place,body,String(post.regions||""),...entities.people,...entities.organizations,...entities.locations,...entities.objects].join(" ");
+  return {title,body,tokens:storyTokenSet(fullText),titleTokens:storyTokenSet(title+" "+eventTitle),
+    actionTokens:storyTokenSet(action+" "+eventTitle),eventTokens,locations,entities:entitiesSet,
+    outcome:storyOutcome(fullText),metricTypes:storyMetricTypes(fullText),eventDate:normalizeEventDate(post.event_date),
+    url:normalizedStoryUrl(post.url),postedAt:new Date(post.posted_at||0).getTime()};
+}
+function findDuplicateStory(post,candidates) {
+  const current=storyEventProfile(post);let best=null;
   for(const candidate of candidates) {
     if(String(candidate.id)===String(post.id))continue;
+    const other=storyEventProfile(candidate);
     if(post.event_key&&candidate.event_key&&String(post.event_key)===String(candidate.event_key))return {id:candidate.id,score:100,reason:"same_event_fingerprint"};
-    const otherTime=new Date(candidate.posted_at||0).getTime();
-    if(Number.isFinite(postTime)&&Number.isFinite(otherTime)&&Math.abs(postTime-otherTime)>5*24*60*60*1000)continue;
-    const otherUrl=normalizedStoryUrl(candidate.url);
-    if(postUrl&&otherUrl&&postUrl===otherUrl)return {id:candidate.id,score:100,reason:"same_url"};
-    const otherTitle=String(candidate.headline||String(candidate.text||"").split(/\\r?\\n/)[0]||"").trim();
-    const otherBody=String(candidate.summary||candidate.text||"").slice(0,2500);
-    const otherCombined=otherTitle+" "+otherBody+" "+String(candidate.regions||"");
-    const otherTokens=storyTokenSet(otherCombined),otherLocations=storyLocationSet(candidate.regions||otherCombined),otherOutcome=storyOutcome(otherCombined);
-    const metricTypes=storyMetricTypes(combined),otherMetricTypes=storyMetricTypes(otherCombined);
-    const metricTypesOverlap=[...metricTypes].some(type=>otherMetricTypes.has(type));
-    if(metricTypes.size&&otherMetricTypes.size&&!metricTypesOverlap) continue;
-    const shared=storyOverlap(tokens,otherTokens);
-    if(locations.size&&otherLocations.size&&!locations.has([...otherLocations][0])&&![...locations].some(x=>otherLocations.has(x)))continue;
-    if((outcome==="fatal_only"&&otherOutcome==="injury_only")||(outcome==="injury_only"&&otherOutcome==="fatal_only"))continue;
-    const titleOverlap=storyOverlap(storyTokenSet(title),storyTokenSet(otherTitle));
-    const bodyOverlap=storyOverlap(storyTokenSet(body),storyTokenSet(otherBody));
-    const numbers=shared.shared.filter(token=>/^\\d{2,}$/.test(token));
-    const distinctive=shared.shared.filter(token=>token.length>=7&&!STORY_DUPLICATE_GENERIC.has(token));
-    const titleDistinctive=titleOverlap.shared.filter(token=>token.length>=6&&!STORY_DUPLICATE_GENERIC.has(token));
-    const sameStory=shared.count>=5&&(
-      (numbers.length>=1&&(titleOverlap.coverage>=0.45||bodyOverlap.coverage>=0.55))||
-      (titleDistinctive.length>=2&&titleOverlap.coverage>=0.55)||
-      (bodyOverlap.coverage>=0.72&&distinctive.length>=2)
+    if(current.url&&other.url&&current.url===other.url)return {id:candidate.id,score:100,reason:"same_url"};
+    if(Number.isFinite(current.postedAt)&&Number.isFinite(other.postedAt)&&Math.abs(current.postedAt-other.postedAt)>5*24*60*60*1000)continue;
+    if(current.eventDate&&other.eventDate) {
+      const days=Math.abs(Date.parse(current.eventDate+"T00:00:00Z")-Date.parse(other.eventDate+"T00:00:00Z"))/86400000;
+      if(days>1)continue;
+    }
+    if(current.metricTypes.size&&other.metricTypes.size&&![...current.metricTypes].some(type=>other.metricTypes.has(type)))continue;
+    if((current.outcome==="fatal_only"&&other.outcome==="injury_only")||(current.outcome==="injury_only"&&other.outcome==="fatal_only"))continue;
+    const shared=storyOverlap(current.tokens,other.tokens),titleOverlap=storyOverlap(current.titleTokens,other.titleTokens);
+    const actionOverlap=storyOverlap(current.actionTokens,other.actionTokens),eventOverlap=storyOverlap(current.eventTokens,other.eventTokens);
+    const locationOverlap=storyOverlap(current.locations,other.locations),entityOverlap=storyOverlap(current.entities,other.entities);
+    const hasSharedPlace=locationOverlap.count>=1;
+    const dateMatch=current.eventDate&&other.eventDate?current.eventDate===other.eventDate:
+      Number.isFinite(current.postedAt)&&Number.isFinite(other.postedAt)&&Math.abs(current.postedAt-other.postedAt)<=48*60*60*1000;
+    const structured=hasSharedPlace&&dateMatch&&(
+      (actionOverlap.count>=2&&actionOverlap.coverage>=0.38)||
+      (eventOverlap.count>=3&&eventOverlap.coverage>=0.38)||
+      (entityOverlap.count>=1&&titleOverlap.count>=2&&titleOverlap.coverage>=0.42)
     );
-    if(sameStory) {
-      const score=Math.round(Math.max(titleOverlap.coverage,bodyOverlap.coverage,shared.coverage)*100);
-      if(!best||score>best.score)best={id:candidate.id,score,reason:"cross_source_content_similarity"};
+    const sameStory=shared.count>=4&&(
+      (hasSharedPlace&&titleOverlap.count>=2&&titleOverlap.coverage>=0.42)||
+      (titleOverlap.coverage>=0.68&&titleOverlap.count>=3)||
+      (eventOverlap.coverage>=0.62&&eventOverlap.count>=3)||
+      (actionOverlap.coverage>=0.72&&actionOverlap.count>=3&&hasSharedPlace)
+    );
+    if(structured||sameStory) {
+      const score=Math.round(Math.max(titleOverlap.coverage,actionOverlap.coverage,eventOverlap.coverage,shared.coverage)*100);
+      if(!best||score>best.score)best={id:candidate.id,score,reason:structured?"structured_event_similarity":"cross_source_content_similarity"};
     }
   }
   return best;
@@ -1205,7 +1242,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       const correctionMessages=[
         ...messages,
         {role:"assistant",content:JSON.stringify(result)},
-        {role:"user",content:"Исправь язык публикации. В перечисленных выше объектах items переведи на естественный русский язык все редакционные текстовые поля: headline, summary, why_it_matters, topic, regions, claims, uncertainties и source_attribution. Удали случайные иероглифы и не оставляй необъяснённые фрагменты на другом языке; имена и бренды передай по-русски. Сохрани смысл и все факты. Не меняй id, is_news, importance, urgency, certainty, corroborating_sources, duplicate_of, should_publish, is_test_content, source_type, claim_status, event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence и editorial_confidence. Верни полный JSON-объект со всеми исходными id, только JSON без Markdown и пояснений."}
+        {role:"user",content:"Исправь язык публикации. В перечисленных выше объектах items переведи на естественный русский язык все редакционные текстовые поля: headline, summary, why_it_matters, topic, regions, claims, uncertainties, source_attribution, event_title, event_type, event_action и event_place. Удали случайные иероглифы и не оставляй необъяснённые фрагменты на другом языке; имена и бренды передай по-русски. Сохрани смысл и все факты. Не меняй id, is_news, importance, urgency, certainty, corroborating_sources, duplicate_of, should_publish, is_test_content, image_search_queries, source_type, claim_status, event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence и editorial_confidence. Верни полный JSON-объект со всеми исходными id, только JSON без Markdown и пояснений."}
       ];
       try {
         const correctedContent=provider==="kyrune"
@@ -1387,6 +1424,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
           fields.count>1?"Совпадения найдены в нескольких отслеживаемых каналах; независимость первоисточников автоматически не гарантируется.":"Один отслеживаемый источник; независимая внешняя проверка не выполнена.",status,...sharedValues]
       );
     }
+    await query("UPDATE public.news_posts SET image_search_queries=$2::jsonb WHERE id=$1",[post.id,JSON.stringify(normalizeImageSearchQueries(item.image_search_queries))]);
     await recordPipelineMetric("event_analysis",{postId:post.id,provider,model,score:eventConfidence,details:{topic:fields.topic,classificationConfidence,editorialConfidence,eventKey:Boolean(eventKey),status}});
     analyzed++;
   }
@@ -1875,8 +1913,8 @@ function commonsAllowedLicense(metadata) {
   if(/non[- ]commercial|\bNC\b|no derivatives|\bND\b|all rights reserved|fair use|nonfree/i.test(combined)) return null;
   const publicDomain=/public domain|public-domain|\bcc0\b|\bpd[-\s]/i.test(combined);
   const creativeCommons=/\bcc[-\s]?by(?:[-\s]?sa)?\b|creativecommons\.org\/licenses\/by(?:-sa)?\//i.test(combined);
-  if(!publicDomain&&!creativeCommons) return null;
-  const label=name|| (publicDomain?"Public domain":"Creative Commons");
+  if(!publicDomain||creativeCommons) return null;
+  const label=/\bcc0\b/i.test(combined)?"CC0":"PD";
   let licenseUrl=/^https:\/\//i.test(url)?url:"";
   if(!licenseUrl&&publicDomain) licenseUrl=/\bcc0\b/i.test(combined)?"https://creativecommons.org/publicdomain/zero/1.0/":"https://creativecommons.org/publicdomain/mark/1.0/";
   if(!licenseUrl&&creativeCommons) {
@@ -1983,113 +2021,130 @@ function transliterateImageText(value) {
   const map={а:"a",б:"b",в:"v",г:"g",д:"d",е:"e",ё:"yo",ж:"zh",з:"z",и:"i",й:"y",к:"k",л:"l",м:"m",н:"n",о:"o",п:"p",р:"r",с:"s",т:"t",у:"u",ф:"f",х:"kh",ц:"ts",ч:"ch",ш:"sh",щ:"shch",ъ:"",ы:"y",ь:"",э:"e",ю:"yu",я:"ya"};
   return String(value||"").toLowerCase().replace(/[а-яё]/g,letter=>map[letter]??letter).replace(/[^a-z0-9 -]/g," ").replace(/\s+/g," ").trim();
 }
-function buildExpandedImageQueries(post,limit=6) {
-  const headline=String(post.headline||"");
-  const topicText=String(post.topic||"")+" "+String(post.regions||"");
+function buildExpandedImageQueries(post,limit=8) {
+  const headline=String(post.headline||""),topicText=String(post.topic||"")+" "+String(post.regions||"");
   const entities=normalizeEventEntities(post.event_entities);
   const entityText=[...entities.people,...entities.organizations,...entities.locations,...entities.objects].join(" ");
   const eventText=[post.event_title,post.event_action,post.event_place,entityText].filter(Boolean).join(" ");
   const sourceText=headline+" "+eventText+" "+topicText+" "+String(post.summary||post.text||"");
   const semantic=commonsSemanticTokens(sourceText);
-  const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","missile","rocket","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration"]);
+  const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","missile","rocket","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration","holiday","holidays","calendar"]);
   const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","japan","tokyo","italy","rome","milan","spain","madrid","barcelona","kingdom","london","india","delhi","egypt","cairo","saudi","arabia","riyadh","emirates","dubai","canada","toronto","ottawa","brazil","australia","sydney"]);
-  const events=[...new Set(semantic.filter(token=>eventTerms.has(token)))];
-  const places=[...new Set(semantic.filter(token=>placeTerms.has(token)))];
-  const concepts=semantic.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token));
-  const person=primaryNamedImageSubject(post);
+  const events=[...new Set(semantic.filter(token=>eventTerms.has(token)))],places=[...new Set(semantic.filter(token=>placeTerms.has(token)))];
+  const concepts=semantic.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token)),person=primaryNamedImageSubject(post);
   const capitalized=[...new Set((headline.match(/[А-ЯЁ][а-яё-]{2,}/g)||[]).map(x=>transliterateImageText(x)))].filter(x=>x.length>2).slice(1,4);
   const latinNames=[...new Set((sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[]).map(x=>x.toLowerCase()))].filter(x=>!COMMONS_STOPWORDS.has(x)).slice(0,4);
   const transliteratedHeadline=transliterateImageText(headline).split(" ").filter(x=>x.length>3&&!COMMONS_STOPWORDS.has(x)).slice(0,5).join(" ");
-  const queries=[];
-  const add=parts=>{
-    const value=parts.filter(Boolean).join(" ").replace(/\s+/g," ").trim();
-    if(value&&value.length>=4&&!queries.includes(value)) queries.push(value);
-  };
-  if(person) {
-    add([person.query,"portrait"]);
-    add([person.query]);
-  }
+  const queries=[],add=parts=>{const value=(Array.isArray(parts)?parts:[parts]).filter(Boolean).join(" ").replace(/\s+/g," ").trim();if(value&&value.length>=4&&!queries.includes(value))queries.push(value);};
+  for(const q of normalizeImageSearchQueries(post.image_search_queries))add(q);
+  for(const q of topicImageFallbackSpec(post).queries.slice(0,3))add(q);
+  if(person){add([person.query,"portrait"]);add(person.query);}
+  if(events.length&&places.length)add([events[0],places[0]]);
+  if(entityText&&events.length)add([entityText.split(" ").slice(0,3).join(" "),events[0],places[0]]);
+  if(events.length&&concepts.length)add([events[0],concepts[0],places[0]]);
+  if(events.length>1&&places.length)add([events[1],places[0]]);
+  if(capitalized.length&&events.length)add([capitalized[0],events[0],places[0]]);
+  if(latinNames.length&&events.length)add([latinNames.slice(0,2).join(" "),events[0],places[0]]);
+  if(places.length&&concepts.length)add([concepts[0],places[0]]);
   if(post.event_title)add([post.event_title,post.event_place||places[0]]);
   if(post.event_action&&post.event_place)add([post.event_action,post.event_place]);
-  if(entityText&&events.length)add([entityText.split(" ").slice(0,3).join(" "),events[0],post.event_place||places[0]]);
-  if(events.length&&places.length) add([events[0],places[0]]);
-  if(events.length>1&&places.length) add([events[1],places[0]]);
-  if(events.length&&concepts.length) add([events[0],concepts[0],places[0]]);
-  if(events.length>1) add(events.slice(0,3));
-  if(capitalized.length&&events.length) add([capitalized[0],events[0],places[0]]);
-  if(latinNames.length&&events.length) add([latinNames.slice(0,2).join(" "),events[0],places[0]]);
-  if(latinNames.length>1) add(latinNames.slice(0,3));
-  if(places.length&&concepts.length) add([concepts[0],places[0]]);
-  if(transliteratedHeadline&&!person) add([transliteratedHeadline,places[0]]);
-  if(!queries.length) add(imageSearchTokens(sourceText,7));
-  if(queries.length<3) add([...imageSearchTokens(headline,5),...imageSearchTokens(topicText,3)]);
+  if(transliteratedHeadline&&!person)add([transliteratedHeadline,places[0]]);
+  if(!queries.length)add(imageSearchTokens(sourceText,7));
+  if(queries.length<3)add([...imageSearchTokens(headline,5),...imageSearchTokens(topicText,3)]);
   return queries.slice(0,limit);
 }
 function imageCandidateScore(post,page,metadata) {
   const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",12),...commonsSemanticTokens(post.headline||"")])].slice(0,20);
-  const eventEntities=normalizeEventEntities(post.event_entities);
-  const eventText=[post.event_title,post.event_action,post.event_place,...eventEntities.people,...eventEntities.organizations,...eventEntities.locations,...eventEntities.objects].filter(Boolean).join(" ");
+  const entities=normalizeEventEntities(post.event_entities);
+  const eventText=[post.event_title,post.event_action,post.event_place,...entities.people,...entities.organizations,...entities.locations,...entities.objects].filter(Boolean).join(" ");
   const eventTokens=[...new Set([...imageSearchTokens(eventText,18),...commonsSemanticTokens(eventText)])].slice(0,22);
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
   const topicTokens=[...new Set([...imageSearchTokens(topicText,8),...commonsSemanticTokens(topicText)])].slice(0,12);
   const contextText=String(post.summary||post.text||"");
   const contextTokens=[...new Set([...imageSearchTokens(contextText,10),...commonsSemanticTokens(contextText)])].slice(0,14);
   const core=[...new Set([...headlineTokens,...eventTokens,...contextTokens,...topicTokens])].slice(0,36);
-  if(core.length<2)return null;
-  const description=commonsField(metadata,"ImageDescription");
-  const title=String(page.title||"").replace(/^File:/i,"");
+  const description=commonsField(metadata,"ImageDescription"),title=String(page.title||"").replace(/^File:/i,"");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
-  const subjectText=title+" "+description;
+  const subjectText=title+" "+description,metaText=subjectText+" "+categories;
   const subjectTokens=new Set([...imageSearchTokens(subjectText,180),...commonsSemanticTokens(subjectText),...rawImageNameTokens(subjectText)]);
-  const metaText=subjectText+" "+categories;
-  const candidateTokens=new Set([...imageSearchTokens(metaText,180),...commonsSemanticTokens(metaText)]);
-  const matched=core.filter(token=>candidateTokens.has(token));
-  const headlineMatched=headlineTokens.filter(token=>subjectTokens.has(token));
-  const eventMatched=eventTokens.filter(token=>subjectTokens.has(token));
-  const anchors=eventImageSubjectAnchors(post);
-  const subjectMatched=anchors.filter(token=>subjectTokens.has(token));
-  const requiredSubjectMatches=anchors.length>=2?2:anchors.length?1:0;
-  if(requiredSubjectMatches&&subjectMatched.length<requiredSubjectMatches)return null;
-  if(matched.length<2)return null;
-  if(headlineTokens.length>=3&&!anchors.length&&headlineMatched.length<2&&eventMatched.length<2)return null;
-  if(headlineTokens.length>=2&&headlineMatched.length===0&&eventMatched.length===0)return null;
-  const denominator=Math.max(2,Math.min(core.length,10));
-  const coverage=matched.length/denominator;
-  if(coverage<0.2)return null;
-  const headlineCoverage=headlineMatched.length/Math.max(1,headlineTokens.length);
-  const eventCoverage=eventMatched.length/Math.max(1,eventTokens.length);
-  const score=matched.length*2.7+headlineMatched.length*5+eventMatched.length*4+
-    subjectMatched.length*9+Math.round(coverage*16)+Math.round(headlineCoverage*8)+Math.round(eventCoverage*8);
-  return {score,title,description,headlineMatched:eventMatched.length+headlineMatched.length,matchedTerms:matched.slice(0,12),matchedSubjects:subjectMatched,topicalFallback:false};
+  const candidateTokens=new Set([...imageSearchTokens(metaText,180),...commonsSemanticTokens(metaText),...rawImageNameTokens(metaText)]);
+  const matched=core.filter(token=>candidateTokens.has(token)),headlineMatched=headlineTokens.filter(token=>subjectTokens.has(token));
+  const eventMatched=eventTokens.filter(token=>subjectTokens.has(token)),anchors=eventImageSubjectAnchors(post);
+  const subjectMatched=anchors.filter(token=>candidateTokens.has(token)),namedPerson=primaryNamedImageSubject(post);
+  if(namedPerson&&!imageMetadataNamesPerson(metaText,namedPerson))return null;
+  const queryMatch=imageQueryMatch(post,metaText),strongQueryMatch=queryMatch.matched>=2&&queryMatch.coverage>=0.28;
+  if(matched.length<2&&!strongQueryMatch)return null;
+  if(headlineTokens.length>=3&&!anchors.length&&headlineMatched.length<2&&eventMatched.length<2&&!strongQueryMatch)return null;
+  if(headlineTokens.length>=2&&headlineMatched.length===0&&eventMatched.length===0&&!strongQueryMatch)return null;
+  if(anchors.length&&subjectMatched.length===0&&!strongQueryMatch)return null;
+  const denominator=Math.max(2,Math.min(core.length,10)),coverage=matched.length/denominator;
+  const headlineCoverage=headlineMatched.length/Math.max(1,headlineTokens.length),eventCoverage=eventMatched.length/Math.max(1,eventTokens.length);
+  const score=matched.length*2.7+headlineMatched.length*5+eventMatched.length*4+subjectMatched.length*7+
+    Math.round(coverage*16)+Math.round(headlineCoverage*8)+Math.round(eventCoverage*8)+queryMatch.matched*6+Math.round(queryMatch.coverage*12);
+  return {score,title,description,headlineMatched:eventMatched.length+headlineMatched.length,matchedTerms:matched.slice(0,12),matchedSubjects:subjectMatched,query:queryMatch.query,queryMatches:queryMatch.matched,topicalFallback:false};
 }
 
 function imageFallbackCandidateScore(post,page,metadata) {
-  // A generic topical illustration is forbidden when the story has a specific named subject.
-  if(eventImageSubjectAnchors(post).length)return null;
   const spec=topicImageFallbackSpec(post);
-  if(!spec.terms.length)return null;
-  const title=String(page.title||"").replace(/^File:/i,"");
-  const description=commonsField(metadata,"ImageDescription");
+  if(!spec.terms.length&&!normalizeImageSearchQueries(post.image_search_queries).length)return null;
+  const title=String(page.title||"").replace(/^File:/i,""),description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
-  const subjectText=(title+" "+description).toLowerCase().replace(/[_-]+/g," ");
-  const metaText=subjectText+" "+categories.toLowerCase().replace(/[_-]+/g," ");
+  const subjectText=(title+" "+description).toLowerCase().replace(/[_-]+/g," "),metaText=subjectText+" "+categories.toLowerCase().replace(/[_-]+/g," ");
   if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner|coat of arms|symbol)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(metaText))return null;
   const story=[post.headline,post.event_title,post.event_action,post.event_place,post.summary,post.text].filter(Boolean).join(" ");
   const storyTokens=new Set([...imageSearchTokens(story,30),...commonsSemanticTokens(story)]);
   const subjectTokens=new Set([...imageSearchTokens(subjectText,140),...commonsSemanticTokens(subjectText)]);
   const storyMatches=[...storyTokens].filter(token=>subjectTokens.has(token));
-  const headlineTokens=imageSearchTokens(post.headline||"",14);
-  const headlineMatches=headlineTokens.filter(token=>subjectTokens.has(token));
-  const categoryMatches=spec.terms.filter(term=>metaText.includes(term));
-  if(storyMatches.length<3)return null;
-  if(headlineTokens.length>=3&&headlineMatches.length<2)return null;
-  return {score:12+categoryMatches.length*2+storyMatches.length*5,title,description,topicalFallback:true,matchedTerms:storyMatches.slice(0,12)};
+  const headlineTokens=imageSearchTokens(post.headline||"",14),headlineMatches=headlineTokens.filter(token=>subjectTokens.has(token));
+  const queryMatch=imageQueryMatch(post,metaText),strongQueryMatch=queryMatch.matched>=2&&queryMatch.coverage>=0.28;
+  const namedPerson=primaryNamedImageSubject(post);
+  if(namedPerson&&!imageMetadataNamesPerson(metaText,namedPerson))return null;
+  if(!strongQueryMatch&&storyMatches.length<3)return null;
+  if(headlineTokens.length>=3&&headlineMatches.length<1&&!strongQueryMatch)return null;
+  return {score:12+storyMatches.length*4+queryMatch.matched*7+Math.round(queryMatch.coverage*10),title,description,topicalFallback:true,matchedTerms:storyMatches.slice(0,12),query:queryMatch.query,queryMatches:queryMatch.matched};
+}
+
+function topicImageFallbackSpec(post={}) {
+  const text=[post.topic,post.headline,post.event_title,post.event_action,post.summary,post.text].filter(Boolean).join(" ").toLowerCase().replace(/ё/g,"е");
+  const placeText=[post.event_place,post.regions,normalizeEventEntities(post.event_entities).locations.join(" ")].filter(Boolean).join(" ");
+  const placeTokens=commonsSemanticTokens(placeText).filter(token=>/^(russia|ukraine|china|israel|iran|france|germany|estonia|japan|turkey|italy|spain|united|states|canada|brazil|australia|moscow|paris|berlin|london|rome|milan|tokyo|beijing|istanbul|dubai)$/.test(token));
+  const place=placeTokens.slice(0,2).join(" ")||"";
+  const rules=[
+    [/праздн|нерабоч|выходн|каникул|новогод|holiday|new year|public day off/,{terms:["holiday","holidays","calendar","celebration","new year"],queries:["public holidays "+place,"New Year holidays calendar "+place,"public holiday calendar "+place]}],
+    [/погод|снег|мороз|жар|температур|шторм|weather|storm|snow|heatwave/,{terms:["weather","forecast","snow","storm","temperature"],queries:["weather conditions "+place,"seasonal weather "+place,"weather forecast photography "+place]}],
+    [/транспорт|авиац|аэропорт|самолет|самолёт|поезд|железнодорож|автобус|метро|дорожн|traffic|railway|airport|aircraft/,{terms:["transport","railway","airport","aircraft","traffic"],queries:["public transport "+place,"transport infrastructure "+place,"railway aviation transport photography"]}],
+    [/пожар|возгоран|дым|fire|wildfire/,{terms:["fire","firefighters","smoke","wildfire"],queries:["firefighters emergency response "+place,"wildfire landscape "+place,"fire safety emergency services"]}],
+    [/дтп|авари|столкнов|крушен|катастроф|accident|crash|derailment/,{terms:["accident","crash","emergency","rescue"],queries:["road safety emergency services "+place,"traffic accident response photography","transport rescue services"]}],
+    [/дрон|беспилот|бпла|ракет|обстрел|удар|военн|арм|military|drone|missile|war/,{terms:["military","aircraft","drone","defence","defense"],queries:["military equipment photography "+place,"aircraft radar surveillance systems","military infrastructure news photography"]}],
+    [/выбор|голосован|парламент|президент|правительств|министр|election|government|parliament|president/,{terms:["government","parliament","election","politics"],queries:["government building "+place,"parliament session photography "+place,"election voting polling station"]}],
+    [/суд|приговор|арест|закон|прокуратур|court|trial|law|justice/,{terms:["court","justice","law","judge"],queries:["courthouse exterior "+place,"courtroom legal system photography","justice law enforcement building"]}],
+    [/банк|рынок|компани|бизнес|эконом|акци|инфляц|business|economy|finance|bank/,{terms:["business","economy","finance","bank","market"],queries:["business district "+place,"financial market economy photography","banking business office"]}],
+    [/врач|медицин|больниц|здравоохран|пациент|health|hospital|medical/,{terms:["hospital","healthcare","medical","doctor"],queries:["hospital healthcare photography "+place,"medical clinic doctors","public health services photography"]}],
+    [/школ|университет|студент|образован|экзамен|school|university|education/,{terms:["school","university","education","classroom"],queries:["school classroom photography "+place,"university campus students","education school building"]}],
+    [/спорт|матч|турнир|чемпионат|футбол|хоккей|теннис|sport|football|hockey|tennis/,{terms:["sport","stadium","football","athlete","competition"],queries:["sports stadium photography "+place,"professional athletes competition","sports training field photography"]}],
+    [/наук|исследован|космос|технолог|нейросет|искусственн.*интеллект|science|research|technology|space/,{terms:["science","research","technology","laboratory"],queries:["science research laboratory photography","technology innovation research centre","space observatory research photography"]}],
+    [/музык|пев|концерт|фильм|кино|театр|выставк|music|concert|film|cinema|theatre/,{terms:["music","concert","cinema","theatre","exhibition"],queries:["concert stage photography "+place,"cinema film production photography","museum theatre cultural venue"]}],
+    [/миграц|беженц|границ|визов|гражданств|migration|refugee|border/,{terms:["migration","border","immigration","refugee"],queries:["border crossing photography "+place,"migration immigration services","airport passport control photography"]}]
+  ];
+  for(const [pattern,spec] of rules)if(pattern.test(text))return {terms:spec.terms,queries:[...new Set(spec.queries.map(q=>q.replace(/\s+/g," ").trim()).filter(q=>q.length>8))]};
+  return {terms:[],queries:[]};
+}
+function imageQueryMatch(post,searchableText) {
+  const queries=[...normalizeImageSearchQueries(post?.image_search_queries),...topicImageFallbackSpec(post).queries].slice(0,10);
+  const tokens=new Set([...imageSearchTokens(searchableText,180),...commonsSemanticTokens(searchableText),...rawImageNameTokens(searchableText)]);
+  let best={matched:0,coverage:0,query:"",matchedTerms:[]};
+  for(const queryText of queries) {
+    const phrase=new Set([...imageSearchTokens(queryText,20),...commonsSemanticTokens(queryText),...rawImageNameTokens(queryText)]);
+    if(phrase.size<2)continue;
+    const shared=[...phrase].filter(token=>tokens.has(token)),coverage=shared.length/phrase.size;
+    if(shared.length>best.matched||(shared.length===best.matched&&coverage>best.coverage))best={matched:shared.length,coverage,query:queryText,matchedTerms:shared};
+  }
+  return best;
 }
 
 async function findWikimediaNewsPhoto(post) {
   const fallbackSpec=topicImageFallbackSpec(post);
-  const specificSubject=eventImageSubjectAnchors(post).length>0;
-  const queries=[...new Set([...buildExpandedImageQueries(post,6),...(specificSubject?[]:fallbackSpec.queries)])].slice(0,8);
+  const queries=[...new Set([...buildExpandedImageQueries(post,8),...fallbackSpec.queries])].slice(0,9);
   if(!queries.length)return null;
   const uniquePages=new Map();
   try {
@@ -2139,7 +2194,7 @@ async function findWikimediaNewsPhoto(post) {
         else if(ageDays>3650) score-=10;
         if(ageDays>7300&&!historicalStory) score-=12;
       }
-      candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score:scored.score,title:scored.title,topicalFallback:Boolean(scored.topicalFallback)});
+      candidates.push({url:imageUrl,pageUrl,author,license:license.label,licenseUrl:license.url,captureDate,score,title:scored.title,topicalFallback:Boolean(scored.topicalFallback),query:scored.query||null});
     }
     candidates.sort((a,b)=>b.score-a.score);
     const selected=candidates[0]||null;
@@ -2162,15 +2217,14 @@ async function findOpenverseNewsPhoto(post) {
     }
   } catch {}
   const fallbackSpec=topicImageFallbackSpec(post);
-  const specificSubject=eventImageSubjectAnchors(post).length>0;
-  const queries=[...new Set([...buildExpandedImageQueries(post,5),...(specificSubject?[]:fallbackSpec.queries.slice(0,2))])].slice(0,6);
+  const queries=[...new Set([...buildExpandedImageQueries(post,6),...fallbackSpec.queries])].slice(0,7);
   if(!queries.length)return null;
   const byId=new Map();
   try {
     for(const queryText of queries) {
       const params=new URLSearchParams({
         q:queryText,
-        license:"cc0,by,by-sa,pdm",
+        license:"cc0,pdm",
         category:"photograph",
         size:"large",
         aspect_ratio:"wide",
@@ -2206,7 +2260,7 @@ async function findOpenverseNewsPhoto(post) {
     const candidates=[];
     for(const item of byId.values()) {
       const license=String(item.license||"").toLowerCase();
-      if(!["cc0","pdm","by","by-sa"].includes(license)||item.mature===true) continue;
+      if(!["cc0","pdm"].includes(license)||item.mature===true) continue;
       if(!["jpg","jpeg","png"].includes(String(item.filetype||"").toLowerCase())) continue;
       if(Number(item.width||0)<700||Number(item.height||0)<390) continue;
       if(!isSafePublicHttpsImageUrl(item.url)) continue;
@@ -2244,20 +2298,13 @@ async function findOpenverseNewsPhoto(post) {
 }
 
 function openversePhotoCaption(post,photo,urgent=false) {
-  const author=photo.creator?htmlEscape(photo.creator):"автор не указан";
-  const title=photo.title?htmlEscape(photo.title.slice(0,90)):"";
-  const source=photo.landingUrl?"<a href='"+htmlEscape(photo.landingUrl)+"'>"+htmlEscape(photo.provider||"Openverse")+"</a>":htmlEscape(photo.provider||"Openverse");
-  const licenseLabel=(photo.license==="cc0"?"CC0":photo.license==="pdm"?"Public Domain Mark":photo.license.toUpperCase())+(photo.licenseVersion?" "+htmlEscape(photo.licenseVersion):"");
-  const license="<a href='"+htmlEscape(photo.licenseUrl)+"'>"+licenseLabel+"</a>";
-  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+(photo.topicalFallback?"Тематическая фотоиллюстрация":"Фото-иллюстрация")+"</i>: "+author+(title?" · "+title:"")+" · "+source+" · "+license;
+  const code=photo.license==="cc0"?"CC0":"PD";
+  return appendPhotoCredit(formatPhotoCaption(post,urgent),"Openverse",code,photo.landingUrl,photo.licenseUrl)||formatPhotoCaption(post,urgent);
 }
+
 function commonsPhotoCaption(post,photo,urgent=false) {
-  const date=photo.captureDate?" · дата съёмки: "+htmlEscape(photo.captureDate):"";
-  const label=photo.topicalFallback?"Тематическая фотоиллюстрация":(photo.captureDate&&post.posted_at&&new Date(photo.captureDate).getTime()<new Date(post.posted_at).getTime()?"Архивное фото":"Фото-иллюстрация");
-  const author=photo.author?htmlEscape(photo.author.slice(0,120)):"автор не указан";
-  const sourceLink="<a href='"+htmlEscape(photo.pageUrl)+"'>Wikimedia Commons</a>";
-  const licenseLink=photo.licenseUrl?"<a href='"+htmlEscape(photo.licenseUrl)+"'>"+htmlEscape(photo.license)+"</a>":htmlEscape(photo.license);
-  return formatPhotoCaption(post,urgent)+"\n\n📷 <i>"+label+"</i>: "+author+" · "+sourceLink+" · "+licenseLink+date;
+  const code=String(photo.license||"PD").toUpperCase()==="CC0"?"CC0":"PD";
+  return appendPhotoCredit(formatPhotoCaption(post,urgent),"Wikimedia Commons",code,photo.pageUrl,photo.licenseUrl)||formatPhotoCaption(post,urgent);
 }
 
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
@@ -2285,22 +2332,18 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       return true;
     } catch(error){log("source_video_group_failed",{source:post.source,postId:Number(post.id),videoCount:sourceVideos.length,error:String(error.message||error).slice(0,180)});}
   }
-  const preferredPhotoUrl=post.telegraph_image_url||post.media_url;
-  if(preferredPhotoUrl) {
-    try {
-      const sourcePhotoMessage=await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
-      await safeSaveTelegramReceipt(post.id,sourcePhotoMessage,"source_photo");
-      const mediaSource=post.telegraph_image_url?"Telegraph":"Source article";
-      await safeSetArticleMediaMetadata(post.id,{source:mediaSource,kind:"original",relevance:0.9});
-      log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),captionLength:mediaCaption.length});
-      await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"original_photo",source:mediaSource}});
-      return true;
-    }catch(error){log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
-  }
+  // Raw article thumbnails are not trusted as relevant news photography; only scored search results may be attached.
   const openversePhoto=await findOpenverseNewsPhoto(post);
   if(openversePhoto) {
     try {
-      const openverseMessage=await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
+      const creditedCaption=appendPhotoCredit(mediaCaption,"Openverse",openversePhoto.license==="cc0"?"CC0":"PD",openversePhoto.landingUrl,openversePhoto.licenseUrl);
+      if(!creditedCaption) {
+        const textMessage=await sendTelegram(botToken,targetChannel,fullText);
+        await safeSaveTelegramReceipt(post.id,textMessage,"text_only_credit_limit");
+        await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
+        return true;
+      }
+      const openverseMessage=await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,creditedCaption);
       await safeSaveTelegramReceipt(post.id,openverseMessage,"openverse_photo");
       await safeSetArticleMediaMetadata(post.id,{source:openversePhoto.provider,kind:"licensed_photo",relevance:openversePhoto.score});
       log("openverse_photo_published_as_single_article",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,captionLength:mediaCaption.length});
@@ -2311,7 +2354,14 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   const commonsPhoto=await findWikimediaNewsPhoto(post);
   if(commonsPhoto) {
     try {
-      const commonsMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
+      const creditedCaption=appendPhotoCredit(mediaCaption,"Wikimedia Commons",String(commonsPhoto.license||"PD").toUpperCase()==="CC0"?"CC0":"PD",commonsPhoto.pageUrl,commonsPhoto.licenseUrl);
+      if(!creditedCaption) {
+        const textMessage=await sendTelegram(botToken,targetChannel,fullText);
+        await safeSaveTelegramReceipt(post.id,textMessage,"text_only_credit_limit");
+        await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
+        return true;
+      }
+      const commonsMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,creditedCaption);
       await safeSaveTelegramReceipt(post.id,commonsMessage,"wikimedia_photo");
       await safeSetArticleMediaMetadata(post.id,{source:"Wikimedia Commons",kind:"licensed_photo",relevance:commonsPhoto.score});
       log("wikimedia_photo_published_as_single_article",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,captionLength:mediaCaption.length});
@@ -2387,7 +2437,7 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
       p.corroborating_sources,p.importance,p.regions,p.topic,
       p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
-      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence,p.source_type,p.claim_status,p.source_attribution,p.is_test_content
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence,p.source_type,p.claim_status,p.source_attribution,p.is_test_content,p.image_search_queries
   `);
   if(!pending.length) return 0;
   const post=pending[0];
@@ -2819,7 +2869,7 @@ async function runPublicationTick() {
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
       p.corroborating_sources,p.importance,p.regions,p.topic,
       p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
-      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence,p.source_type,p.claim_status,p.source_attribution,p.is_test_content
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence,p.source_type,p.claim_status,p.source_attribution,p.is_test_content,p.image_search_queries
   `);
   if(!claimed.length) {
     await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
@@ -3387,5 +3437,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
-export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
+export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, normalizeImageSearchQueries, storyTokenSet, storyEventProfile, findDuplicateStory, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, topicImageFallbackSpec, imageQueryMatch, buildExpandedImageQueries, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
