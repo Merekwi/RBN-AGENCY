@@ -64,6 +64,21 @@ test("wrong topic labels cannot inject unrelated image concepts", () => {
   assert.match(spec.queries.join(" ").toLowerCase(), /pig farming|pork|livestock|meat processing/);
 });
 
+test("headline-level legal event outranks incidental drones mentioned in article", () => {
+  const spec = topicImageFallbackSpec({
+    headline: "Россиянина оштрафовали за лайк комментарию к видео с дронами",
+    summary: "В публикации упоминались беспилотники, военная техника и обстоятельства административного дела.",
+    topic: "Право и суды",
+    event_title: "Штраф за лайк комментарию к видео",
+    event_type: "Правонарушение",
+    event_action: "Назначение административного штрафа",
+    event_place: "Россия"
+  });
+  const queries = spec.queries.join(" ").toLowerCase();
+  assert.match(queries, /courthouse|courtroom|legal system|justice/);
+  assert.doesNotMatch(queries, /drone|aircraft|military/);
+});
+
 test("truck imports use commercial vehicle concepts, not livestock concepts", () => {
   const spec = topicImageFallbackSpec({
     headline: "Россия в ноябре удвоила импорт китайских грузовиков",
