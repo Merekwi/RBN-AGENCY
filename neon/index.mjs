@@ -2674,17 +2674,26 @@ async function scheduleQueuedPosts() {
 }
 
 async function runPublicationTick() {
+  const workerRunAt=new Date().toISOString();
+  await setRuntime("worker_publisher_last_run_at",workerRunAt);
   await reconcileTelegramPublicationReceipts();
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
   const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel,credentials);
-  if(urgentPublished) return {published:0,urgentPublished,waiting:"urgent_priority"};
+  if(urgentPublished) {
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
+    return {published:0,urgentPublished,waiting:"urgent_priority"};
+  }
   const scheduledAssigned=await scheduleQueuedPosts();
   const dueRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='scheduled' AND scheduled_at<=now()");
   const dueCount=Number(dueRows[0]?.count||0);
-  if(!dueCount) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  if(!dueCount) {
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
+    return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  }
   if(!await claimPublicationSlot()) {
     log("publication_slot_busy",{kind:"regular",dueCount});
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
     return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,rateLimited:true,dueCount};
   }
   const claimed=await query(`
@@ -2702,11 +2711,15 @@ async function runPublicationTick() {
       p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
       p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence
   `);
-  if(!claimed.length) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  if(!claimed.length) {
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
+    return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  }
   const post=claimed[0];
   try {
     await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
     log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline,batchPosition:1,batchSize:1,dueCount});
     return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,claimed:1};
   } catch(error) {
@@ -2765,6 +2778,8 @@ async function releaseAiLock() {
   await query("UPDATE public.news_ai_worker_lock SET locked_until='-infinity' WHERE id=true");
 }
 async function runCollectionTick() {
+  const workerRunAt=new Date().toISOString();
+  await setRuntime("worker_collector_last_run_at",workerRunAt);
   const lockAcquired=await acquireLock();
   if(!lockAcquired) {
     log("collector_lock_skipped");
@@ -2773,7 +2788,10 @@ async function runCollectionTick() {
   try {
     const row=await getConfig(),config=row.public_config||{};
     const sources=Array.isArray(config.sources)?config.sources.map(v=>String(v).replace(/^@/,"").trim()).filter(Boolean):[];
-    if(!sources.length) return {ok:true,checked:0,reason:"no_sources"};
+    if(!sources.length) {
+      await setRuntime("worker_collector_last_success_at",new Date().toISOString());
+      return {ok:true,checked:0,reason:"no_sources"};
+    }
     const pressureRows=await query("SELECT count(*)::int AS fresh FROM public.news_posts WHERE status='new'");
     const freshBacklog=Number(pressureRows[0]?.fresh||0);
     const sourceBudget=Math.min(sources.length,freshBacklog>=36?3:freshBacklog>=18?4:freshBacklog>=6?6:10);
@@ -2807,6 +2825,7 @@ async function runCollectionTick() {
     const result={ok:true,scanned,sourceBudget,inserted,checked,pages,failed:failures,nextSource:sources[cursor],elapsedMs:Date.now()-startedAt};
     log("collector_adaptive_sweep_complete",result);
     await recordPipelineMetric("source_collection",{elapsedMs:result.elapsedMs,details:{sourceBudget,scanned:scanned.length,inserted,checked,pages,failed:failures.length}});
+    await setRuntime("worker_collector_last_success_at",new Date().toISOString());
     return result;
   } finally { await releaseLock(); }
 }
@@ -2831,10 +2850,13 @@ function isKyruneTransientError(message) {
   return /HTTP 429|rate.?limit|too many requests|fetch failed|ECONN|HTTP 5\d\d|network error/i.test(String(message||""));
 }
 async function runAiBacklogTick() {
+  const workerRunAt=new Date().toISOString();
+  await setRuntime("worker_ai_last_run_at",workerRunAt);
   const before=await query("SELECT count(*)::int AS count,EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
   const remainingBefore=Number(before[0]?.count||0);
   const oldestBefore=Number(before[0]?.oldest_age_seconds||0);
   if(!remainingBefore) {
+    await setRuntime("worker_ai_last_success_at",new Date().toISOString());
     log("ai_worker_queue_empty",{scheduledMaintenance:true});
     return {ok:true,complete:true,remaining:0};
   }
@@ -2990,6 +3012,7 @@ async function runAiBacklogTick() {
     if(remaining>0)log("ai_adaptive_backlog_remains",{remaining,oldestAgeSeconds,passes,maxPasses,quota:result.quota});
     log("ai_worker_tick_complete",result);
     await recordPipelineMetric("ai_worker_tick",{provider:providerUsed,details:{remaining,passes,maxPasses,quota:result.quota}});
+    await setRuntime("worker_ai_last_success_at",new Date().toISOString());
     return result;
   } catch(error) {
     const message=String(error.message||error).slice(0,300);
