@@ -879,7 +879,6 @@ function normalizeAiResult(content,posts,allowPartial=false) {
   return {...(Array.isArray(parsed)?{}:parsed),items:normalized,missingIds};
 }
 
-function normalizeImageSearchQueries
 function normalizeImageSearchQueries(value) {
   const raw=Array.isArray(value)?value:(typeof value==="string"?value.split(/[\n;|]+/):[]);
   const output=[];
