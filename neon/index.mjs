@@ -841,7 +841,7 @@ function isNonRussianEditorialItem(item) {
     {value:item?.headline,min:18},{value:item?.summary,min:35},{value:item?.why_it_matters,min:25},
     {value:item?.topic,min:7},{value:Array.isArray(item?.regions)?item.regions.join(" "):item?.regions,min:7},
     {value:item?.claims,min:30},{value:item?.uncertainties,min:30},
-    {value:item?.event_title,min:12},{value:item?.event_type,min:7},
+    {value:item?.event_title,min:12},{value:item?.event_type,min:4},
     {value:item?.event_action,min:16},{value:item?.event_place,min:4}
   ];
   return fields.some(field=>{
@@ -2124,6 +2124,7 @@ function topicImageFallbackSpec(post={}) {
     [/дрон|беспилот|бпла|ракет|обстрел|удар|военн|арм|military|drone|missile|war/,{terms:["military","aircraft","drone","defence","defense"],queries:["military equipment photography "+place,"aircraft radar surveillance systems","military infrastructure news photography"]}],
     [/выбор|голосован|парламент|президент|правительств|министр|election|government|parliament|president/,{terms:["government","parliament","election","politics"],queries:["government building "+place,"parliament session photography "+place,"election voting polling station"]}],
     [/суд|приговор|арест|закон|прокуратур|court|trial|law|justice/,{terms:["court","justice","law","judge"],queries:["courthouse exterior "+place,"courtroom legal system photography","justice law enforcement building"]}],
+    [/импорт|экспорт|торгов|грузовик|автомобил|поставк|логист|фрахт|перевозк|trade|cargo|freight|truck|import|export/,{terms:["trade","cargo","freight","truck","logistics","transport"],queries:["freight trucks logistics transport","commercial trucks road freight","international trade cargo logistics"]}],
     [/банк|рынок|компани|бизнес|эконом|акци|инфляц|business|economy|finance|bank/,{terms:["business","economy","finance","bank","market"],queries:["business district "+place,"financial market economy photography","banking business office"]}],
     [/врач|медицин|больниц|здравоохран|пациент|health|hospital|medical/,{terms:["hospital","healthcare","medical","doctor"],queries:["hospital healthcare photography "+place,"medical clinic doctors","public health services photography"]}],
     [/школ|университет|студент|образован|экзамен|school|university|education/,{terms:["school","university","education","classroom"],queries:["school classroom photography "+place,"university campus students","education school building"]}],
@@ -2523,6 +2524,14 @@ async function ensurePublicationSourceClearance(post) {
       [post.id]
     );
     log("publication_blocked_test_content",{postId:Number(post.id)});
+    return false;
+  }
+  if(isNonRussianEditorialItem(post)) {
+    await query(
+      "UPDATE public.news_posts SET status='new',scheduled_at=NULL,importance=NULL,topic=NULL,regions=NULL,urgency='normal',headline=NULL,summary=NULL,why_it_matters=NULL,certainty=NULL,corroborating_sources=NULL,claims=NULL,uncertainties=NULL,verification_status=NULL,verification_summary='Материал возвращён на повторный анализ: редакционные поля содержат посторонний язык.',event_key=NULL,event_title=NULL,event_type=NULL,event_place=NULL,event_date=NULL,event_action=NULL,event_outcome=NULL,event_entities='{}'::jsonb,event_confidence=NULL,classification_confidence=NULL,editorial_confidence=NULL,image_search_queries='[]'::jsonb,image_source=NULL,image_kind=NULL,image_relevance=NULL WHERE id=$1 AND status='publishing'",
+      [post.id]
+    );
+    log("publication_blocked_non_russian_editorial_fields",{postId:Number(post.id)});
     return false;
   }
   if(!hasEditorialSourceAssessment(post)) {
