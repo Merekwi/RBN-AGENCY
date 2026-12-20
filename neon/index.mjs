@@ -1949,9 +1949,13 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       else log("cloudflare_news_image_failed",{postId:Number(post.id),error:message});
     }
   }else log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
-  log("news_published_without_image",{source:post.source,postId:Number(post.id)});
-  await sendTelegramLong(botToken,targetChannel,fullText);
-  return true;
+  const retryAt=Date.now()+5*60*1000;
+  try {await setRuntime("image_retry_after_"+Number(post.id),String(retryAt));} catch {}
+  log("news_image_unavailable_requeued",{source:post.source,postId:Number(post.id),topic:post.topic||null,retryAt:new Date(retryAt).toISOString()});
+  const imageError=new Error("No suitable licensed image found; article held for retry instead of publishing without a photo");
+  imageError.code="NEWS_IMAGE_UNAVAILABLE";
+  imageError.retryMinutes=5;
+  throw imageError;
 }
 async function claimPublicationSlot() {
   const rows=await query(`
@@ -1966,7 +1970,12 @@ async function claimPublicationSlot() {
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
   await pruneRecentDuplicates();
   const exists=await query("SELECT id FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 1");
-  if(!exists.length) return 0;
+  if(!exists.length)return 0;
+  const retryAfter=Number(await getRuntime("image_retry_after_"+Number(exists[0].id)))||0;
+  if(retryAfter>Date.now()) {
+    log("urgent_image_retry_deferred",{postId:Number(exists[0].id),retryAt:new Date(retryAfter).toISOString()});
+    return 0;
+  }
   if(!await claimPublicationSlot()) {
     log("publication_slot_busy",{kind:"urgent"});
     return 0;
@@ -1993,6 +2002,10 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     return 1;
   } catch(error) {
     await query("UPDATE public.news_posts SET status='urgent_pending' WHERE id=$1 AND status='publishing'",[post.id]);
+    if(error.code==="NEWS_IMAGE_UNAVAILABLE") {
+      log("urgent_article_waiting_for_image",{postId:Number(post.id),retryMinutes:Number(error.retryMinutes)||5});
+      return 0;
+    }
     log("urgent_article_requeued",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
     throw error;
   }
@@ -2258,7 +2271,12 @@ async function runPublicationTick() {
     log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline,batchPosition:1,batchSize:1,dueCount});
     return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,claimed:1};
   } catch(error) {
-    await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+interval '1 minute' WHERE id=$1 AND status='publishing'",[post.id]);
+    const retryMinutes=error.code==="NEWS_IMAGE_UNAVAILABLE"?(Number(error.retryMinutes)||5):1;
+    await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+make_interval(mins=>$2::double precision) WHERE id=$1 AND status='publishing'",[post.id,retryMinutes]);
+    if(error.code==="NEWS_IMAGE_UNAVAILABLE") {
+      log("scheduled_article_waiting_for_image",{postId:Number(post.id),retryMinutes,requeued:1});
+      return {published:0,urgentPublished:0,scheduledAssigned,waiting:"image_retry",retryMinutes,dueCount};
+    }
     log("scheduled_article_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,200),requeued:1});
     throw error;
   }
