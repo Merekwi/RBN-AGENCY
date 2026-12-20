@@ -159,10 +159,13 @@ function extractTelegramVideos(block) {
     if(safe&&!videos.includes(safe)&&videos.length<10)videos.push(safe);
   };
   for(const match of source.matchAll(/<(?:video|source|a)\b[^>]*>/gi)) {
-    const tag=match[0];
+    const tag=match[0],tagName=(tag.match(/^<\s*([a-z0-9]+)/i)||[])[1]?.toLowerCase()||"";
+    const declared=htmlAttribute(tag,"type")||((tagName==="video"||tagName==="source")?"video/mp4":"");
     for(const attr of ["src","data-src","data-video-url","href"]) {
       const raw=htmlAttribute(tag,attr);
-      if(raw)add(raw,htmlAttribute(tag,"type")||"video/mp4");
+      if(!raw)continue;
+      if(attr==="href"&&!declared&&!/\.(?:mp4|m4v)(?:[?#]|$)/i.test(raw))continue;
+      add(raw,declared);
     }
   }
   const patterns=[
@@ -369,10 +372,13 @@ function parseArticlePage(html,articleUrl) {
   }
   const videoCandidates=[meta["og:video:secure_url"],meta["og:video"],meta["og:video:url"],meta["twitter:player:stream"],...jsonVideos];
   for(const match of source.matchAll(/<(?:video|source|a)\b[^>]*>/gi)) {
-    const tag=match[0],type=htmlAttribute(tag,"type");
+    const tag=match[0],tagName=(tag.match(/^<\s*([a-z0-9]+)/i)||[])[1]?.toLowerCase()||"",type=htmlAttribute(tag,"type");
+    const declared=type||((tagName==="video"||tagName==="source")?"video/mp4":"");
     for(const attr of ["src","data-src","data-video-url","href"]) {
       const candidate=htmlAttribute(tag,attr);
-      if(candidate)videoCandidates.push({url:candidate,type});
+      if(!candidate)continue;
+      if(attr==="href"&&!declared&&!/\.(?:mp4|m4v)(?:[?#]|$)/i.test(candidate))continue;
+      videoCandidates.push({url:candidate,type:declared});
     }
   }
   const videos=[];
@@ -809,7 +815,7 @@ function isNonRussianEditorialItem(item) {
 function normalizeNewsTopic(value,headline="",summary="") {
   const content=(String(headline||"")+" "+String(summary||"")).toLowerCase().replace(/ё/g,"е");
   const proposed=String(value||"").toLowerCase().replace(/ё/g,"е");
-  if(/метро|метрополитен|subway|underground/i.test(content)&&/правил|провоз|пронос|перевоз|багаж|елк|новогодн|christmas tree|fir tree/i.test(content)) return "Транспорт";
+  if(/метро|метрополитен|subway|underground/i.test(content)&&/правил|провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(content)) return "Транспорт";
   if(/домашн.{0,14}насил|сексуальн.{0,12}насил|обвинил.{0,50}(?:насил|напад)|прокуратур.{0,50}обвини|уголовн.{0,12}дел|приговор|судебн.{0,12}иск/.test(content)) return "Право и суды";
   if(/грипп|орви|симптом.{0,24}(?:болезн|заболеван|инфекц)|вирусолог|эпидем|вакцин|инфекционн.{0,12}заболеван|медицинск.{0,12}помощ/.test(content)) return "Здоровье";
   if(/сокращ.{0,24}рабоч.{0,12}дн|рабоч.{0,12}дн.{0,24}сокращ|шестидневн.{0,12}недел|выходн.{0,12}дн|рабоч.{0,12}недел/.test(content)) return "Общество";
@@ -1777,7 +1783,7 @@ function imageCandidateScore(post,page,metadata) {
   const policeVisual=/\b(?:police|polizei|checkpoint|barricade|security checkpoint|military police)\b|блокпост|полиц|оцеплен/i.test(directEvidence);
   const policeStory=/полици|полицейск|силовик|жандарм|блокпост|оцеплен|police|polizei|checkpoint/i.test(headlineContext);
   if(policeVisual&&!policeStory)return null;
-  const metroCarryStory=/метро|метрополитен|subway|underground/i.test(headlineContext)&&/провоз|пронос|перевоз|багаж|елк|новогодн|christmas tree|fir tree/i.test(headlineContext);
+  const metroCarryStory=/метро|метрополитен|subway|underground/i.test(headlineContext)&&/провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(headlineContext);
   if(metroCarryStory&&(policeVisual||!/\b(?:metro|subway|underground|railway|train|tram)\b|метро|метрополитен/i.test(directEvidence)))return null;
   for(const [pattern,tokens] of eventSpecific) {
     if(pattern.test(headlineContext)&&!tokens.some(token=>directEvidence.includes(token))) return null;
@@ -1795,7 +1801,7 @@ function imageCandidateScore(post,page,metadata) {
 function topicImageFallbackSpec(post) {
   const topic=normalizeNewsTopic(post.topic,post.headline||"",post.summary||"");
   const story=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.text||"");
-  if(topic==="Транспорт"&&/метро|метрополитен|subway|underground/i.test(story)&&/провоз|пронос|перевоз|багаж|елк|новогодн|christmas tree|fir tree/i.test(story)) {
+  if(topic==="Транспорт"&&/метро|метрополитен|subway|underground/i.test(story)&&/провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(story)) {
     return {queries:["metro Christmas tree","subway Christmas tree","Christmas tree on metro train"],terms:["metro","subway","train","railway","christmas tree","fir tree","spruce"]};
   }
   if(topic==="Политика"&&/протест|митинг|демонстрац|столкнов|схватк|стычк|силовик|сторонник/i.test(story)) {
