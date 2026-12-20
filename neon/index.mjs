@@ -1978,7 +1978,7 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     FROM candidate c WHERE p.id=c.id AND p.status='urgent_pending'
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
-      p.corroborating_sources,p.importance,p.regions
+      p.corroborating_sources,p.importance,p.regions,p.topic
   `);
   if(!pending.length) return 0;
   const post=pending[0];
@@ -2244,7 +2244,7 @@ async function runPublicationTick() {
     FROM candidate c WHERE p.id=c.id AND p.status='scheduled'
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
-      p.corroborating_sources,p.importance,p.regions
+      p.corroborating_sources,p.importance,p.regions,p.topic
   `);
   if(!claimed.length) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
   const post=claimed[0];
