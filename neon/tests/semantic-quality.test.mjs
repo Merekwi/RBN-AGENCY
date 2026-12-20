@@ -46,6 +46,38 @@ test("holiday stories generate broad country-level image searches", () => {
   assert.ok(expanded.some(query => /new year holidays calendar russia/i.test(query)));
 });
 
+test("wrong topic labels cannot inject unrelated image concepts", () => {
+  const post = {
+    headline: "Россия в ноябре утроила экспорт свинины в Китай",
+    summary: "Экспорт свинины из России в Китай вырос втрое.",
+    topic: "Спорт",
+    event_title: "Рост экспорта свинины из России в Китай",
+    event_type: "Торговое событие",
+    event_action: "Увеличение поставок свинины",
+    event_place: "Россия, Китай",
+    regions: ["Россия", "Китай"]
+  };
+  const queries = buildExpandedImageQueries(post, 10).join(" ").toLowerCase();
+  assert.match(queries, /pig farming|pork|livestock|meat production/);
+  assert.doesNotMatch(queries, /football|soccer|stadium|sport/);
+  const spec = topicImageFallbackSpec(post);
+  assert.match(spec.queries.join(" ").toLowerCase(), /pig farming|pork|livestock|meat processing/);
+});
+
+test("truck imports use commercial vehicle concepts, not livestock concepts", () => {
+  const spec = topicImageFallbackSpec({
+    headline: "Россия в ноябре удвоила импорт китайских грузовиков",
+    summary: "Поставки грузовых автомобилей из Китая в Россию выросли.",
+    topic: "Спорт",
+    event_title: "Рост импорта грузовиков из Китая",
+    event_action: "Увеличение импорта коммерческого транспорта",
+    event_place: "Россия, Китай",
+    regions: ["Россия", "Китай"]
+  });
+  assert.match(spec.queries.join(" ").toLowerCase(), /commercial trucks|freight trucks/);
+  assert.doesNotMatch(spec.queries.join(" ").toLowerCase(), /pig farming|pork|livestock/);
+});
+
 test("Russian inflections converge for event deduplication", () => {
   const tokens = storyTokenSet("Крымский Крымского Крымскому мосту");
   assert.ok(tokens.has("крым"));
