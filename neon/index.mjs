@@ -16,7 +16,9 @@ const KYRUNE_AI_BATCH = 6;
 const OPENROUTER_DAILY_LIMIT = 45;
 // Adaptive ceiling for the six-key shared ERO pool; provider-side exhaustion still stops requests.
 const KYRUNE_POOL_DAILY_LIMIT = 600;
-const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT;
+const KYRUNE_BASE_MODEL_DAILY_LIMIT = 60;
+// Soft ceiling for the shared base-model pool; Kyrune's gateway remains authoritative.
+const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT + KYRUNE_BASE_MODEL_DAILY_LIMIT;
 const KYRUNE_PUBLIC_CHAT_URL = "https://br-divine-mud-bg4yk8bu-eroapi.compute.c-9.eu-central-1.aws.neon.tech/api/ero/public-chat";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const CLOUDFLARE_IMAGE_DAILY_LIMIT = 20;
@@ -773,13 +775,36 @@ function normalizeAiResult(content,posts) {
   return {...(Array.isArray(parsed)?{}:parsed),items:normalized};
 }
 async function getQuota(provider="openrouter") {
-  const prefix=provider==="kyrune"?"kyrune_pool_daily_":"openrouter_daily_";
+  const prefix=provider==="kyrune"?"kyrune_pool_daily_":provider==="kyrune_base"?"kyrune_base_pool_daily_":"openrouter_daily_";
   const key=prefix+new Date().toISOString().slice(0,10);
   const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
   return {key,used:rows.length?Number(rows[0].value)||0:0};
 }
 async function setQuota(key,value) {
   await query("INSERT INTO public.news_runtime_state(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()",[key,String(value)]);
+}
+function kyruneModelOrder(task="news_analysis_editorial",preferredModel="") {
+  const profiles={
+    news_analysis_editorial:[
+      "kyrune-mini-1.0-free","glm-5.3-flash","qwen-3.5-27b","deepseek-v4-flash-0731",
+      "minimax-m3.1-flash","kimi-k2.6","glm-5.3","deepseek-v3.2"
+    ],
+    event_verification:[
+      "deepseek-v3.2","kimi-k2.6","glm-5.3","deepseek-v4-flash-0731",
+      "qwen-3.5-27b","kyrune-mini-1.0-free"
+    ]
+  };
+  const base=profiles[task]||profiles.news_analysis_editorial;
+  const preferred=String(preferredModel||"").trim();
+  if(!preferred||preferred==="kyrune-mini-1.0-free")return [...base];
+  return [base[0],preferred,...base.slice(1).filter(model=>model!==preferred)];
+}
+function kyruneQuotaBucket(model) {
+  return String(model||"")==="kyrune-mini-1.0-free"?"kyrune":"kyrune_base";
+}
+function nextUtcQuotaReset(now=Date.now()) {
+  const date=new Date(now);
+  return new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate()+1,0,5,0)).toISOString();
 }
 function meaningfulWords(value) {
   return String(value||"").toLowerCase().replace(/ё/g,"е").match(/[a-zа-я]{3,}/giu)||[];
@@ -1090,9 +1115,12 @@ function sourceFallbackIsRussian(value) {
   return letters.length>=50&&cyrillic.length/Math.max(1,letters.length)>=0.58;
 }
 async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=null) {
-  const quota=await getQuota(provider);
-  const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
-  if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
+  const model=provider==="kyrune"?(modelOverride||"kyrune-mini-1.0-free"):(config.model||DEFAULT_MODEL);
+  const quotaProvider=provider==="kyrune"?kyruneQuotaBucket(model):provider;
+  const startedAt=Date.now();
+  const quota=await getQuota(quotaProvider);
+  const providerLimit=quotaProvider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:quotaProvider==="kyrune_base"?KYRUNE_BASE_MODEL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
+  if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,quotaProvider,model,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,model,reason:"daily_limit"};}
   const batchLimit=provider==="kyrune"?KYRUNE_AI_BATCH:MAX_AI_BATCH;
   await pruneRecentDuplicates();
   const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,video_urls,telegraph_url,telegraph_image_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
@@ -1116,7 +1144,6 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
     {role:"user",content:analysisPrompt(safePosts)},
   ];
-  const model=provider==="kyrune"?(modelOverride||"kyrune-mini-1.0-free"):(config.model||DEFAULT_MODEL);
   const content=provider==="kyrune"
     ? await kyrunePoolChat(messages,model)
     : await openRouterChat(apiKey,model,messages,9000);
@@ -1125,7 +1152,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     result=normalizeAiResult(content,safePosts);
   } catch(parseError) {
     if(provider!=="kyrune") throw parseError;
-    const retryQuota=await getQuota(provider);
+    const retryQuota=await getQuota(quotaProvider);
     if(retryQuota.used>=providerLimit) throw parseError;
     log("kyrune_invalid_output_retry",{error:String(parseError.message||parseError).slice(0,180),responsePreview:String(content||"").slice(0,180)});
     await setQuota(retryQuota.key,retryQuota.used+1);
@@ -1139,7 +1166,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   }
   const languageIssues=result.items.filter(isNonRussianEditorialItem);
   if(languageIssues.length) {
-    const latestQuota=await getQuota(provider);
+    const latestQuota=await getQuota(quotaProvider);
     if(latestQuota.used<providerLimit) {
       await setQuota(latestQuota.key,latestQuota.used+1);
       const correctionMessages=[
@@ -1164,6 +1191,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   }
   let analyzed=0;
   const byId=new Map(result.items.map(item=>[Number(item.id),item]));
+  let confidenceTotal=0;
   for (const post of safePosts) {
     const item=byId.get(post.id); if (!item) continue;
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
@@ -1184,31 +1212,63 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const summaryWeak=editorialSummary.length<80;
     const headlineEcho=repeatsSourceHeadline(sourceFallback.headline,editorialSummary);
     const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
-    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak;
+    const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
+    const fallbackConfidence=certainty==="high"?0.86:certainty==="medium"?0.68:0.38;
+    const eventConfidence=confidenceValue(item.event_confidence,fallbackConfidence);
+    const classificationConfidence=confidenceValue(item.classification_confidence,eventConfidence);
+    const editorialConfidence=confidenceValue(item.editorial_confidence,fallbackConfidence);
+    const lowConfidence=eventConfidence<0.35||classificationConfidence<0.35||editorialConfidence<0.35;
+    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak||lowConfidence;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
-    if(headlineFallback||summaryFallback||languageFallback) log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,languageFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
-    if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,summaryLength:editorialSummary.length});
-    const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
-    const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
-    const fields={topic:normalizeNewsTopic(item.topic,editorialHeadline,editorialSummary),headline:editorialHeadline,
-      summary:editorialSummary,why:languageFallback?"":String(item.why_it_matters||"").slice(0,220),
-      claims:String(item.claims||"").slice(0,1200),uncertainties:String(item.uncertainties||"").slice(0,1200),
-      count:Math.max(1,Number(item.corroborating_sources)||1)};
-    if (item.duplicate_of) {
-      await query("UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,headline=$5,summary=$6,claims=$7,uncertainties=$8,corroborating_sources=$9,verification_status='duplicate',verification_summary='Повтор события из другого сообщения.',status='skipped' WHERE id=$1",
-        [post.id,importance,fields.topic,regions,fields.headline,fields.summary,fields.claims,fields.uncertainties,fields.count]);
+    if(headlineFallback||summaryFallback||languageFallback)log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,languageFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
+    if(editorialRejected)log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,lowConfidence,eventConfidence,classificationConfidence,editorialConfidence,summaryLength:editorialSummary.length});
+    const verificationStatus=lowConfidence?"needs_review":Number(item.corroborating_sources)>1?"multi_source":"single_source";
+    const eventEntities=normalizeEventEntities(item.event_entities||item.entities);
+    const eventTitle=String(item.event_title||"").trim().slice(0,240);
+    const eventType=String(item.event_type||"").trim().slice(0,80);
+    const eventAction=String(item.event_action||item.main_action||"").trim().slice(0,300);
+    const eventPlace=String(item.event_place||item.place||"").trim().slice(0,180);
+    const eventDate=normalizeEventDate(item.event_date);
+    const eventOutcome=String(item.event_outcome||item.primary_outcome||"").trim().slice(0,240);
+    const eventKey=buildEventFingerprint({
+      event_title:eventTitle,event_type:eventType,event_action:eventAction,event_place:eventPlace,event_date:eventDate,
+      event_entities:eventEntities,event_confidence:eventConfidence
+    });
+    const fields={
+      topic:normalizeNewsTopic(item.topic,editorialHeadline,editorialSummary,post.text),
+      headline:editorialHeadline,summary:editorialSummary,
+      why:languageFallback?"":String(item.why_it_matters||"").slice(0,220),
+      claims:String(item.claims||"").slice(0,1200),
+      uncertainties:String(item.uncertainties||"").slice(0,1200),
+      count:Math.max(1,Number(item.corroborating_sources)||1)
+    };
+    confidenceTotal+=eventConfidence;
+    const sharedValues=[
+      eventKey,eventTitle,eventType,eventPlace,eventDate,eventAction,eventOutcome,JSON.stringify(eventEntities),
+      eventConfidence,classificationConfidence,editorialConfidence
+    ];
+    if(item.duplicate_of) {
+      await query(
+        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,headline=$5,summary=$6,claims=$7,uncertainties=$8,corroborating_sources=$9,verification_status='duplicate',verification_summary='Повтор события из другого сообщения.',status='skipped',event_key=$10,event_title=$11,event_type=$12,event_place=$13,event_date=$14::date,event_action=$15,event_outcome=$16,event_entities=$17::jsonb,event_confidence=$18,classification_confidence=$19,editorial_confidence=$20 WHERE id=$1",
+        [post.id,importance,fields.topic,regions,fields.headline,fields.summary,fields.claims,fields.uncertainties,fields.count,...sharedValues]
+      );
     } else {
-      await query("UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,urgency=$5,headline=$6,summary=$7,why_it_matters=$8,certainty=$9,corroborating_sources=$10,claims=$11,uncertainties=$12,verification_status=$13,verification_summary=$14,status=$15 WHERE id=$1",
+      await query(
+        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,urgency=$5,headline=$6,summary=$7,why_it_matters=$8,certainty=$9,corroborating_sources=$10,claims=$11,uncertainties=$12,verification_status=$13,verification_summary=$14,status=$15,event_key=$16,event_title=$17,event_type=$18,event_place=$19,event_date=$20::date,event_action=$21,event_outcome=$22,event_entities=$23::jsonb,event_confidence=$24,classification_confidence=$25,editorial_confidence=$26 WHERE id=$1",
         [post.id,importance,fields.topic,regions,status==="urgent_pending"?"urgent":"normal",fields.headline,fields.summary,fields.why,certainty,fields.count,fields.claims,fields.uncertainties,verificationStatus,
-          fields.count>1?"Совпадения найдены в нескольких отслеживаемых каналах; независимость первоисточников автоматически не гарантируется.":"Один отслеживаемый источник; независимая внешняя проверка не выполнена.",status]);
+          lowConfidence?"Уверенность модели ниже порога автоматической публикации; материал сохранён для дополнительной проверки.":
+          fields.count>1?"Совпадения найдены в нескольких отслеживаемых каналах; независимость первоисточников автоматически не гарантируется.":"Один отслеживаемый источник; независимая внешняя проверка не выполнена.",status,...sharedValues]
+      );
     }
+    await recordPipelineMetric("event_analysis",{postId:post.id,provider,model,score:eventConfidence,details:{topic:fields.topic,classificationConfidence,editorialConfidence,eventKey:Boolean(eventKey),status}});
     analyzed++;
   }
-  const usedNow=Number((await getQuota(provider)).used);
+  const usedNow=Number((await getQuota(quotaProvider)).used);
   if(provider==="kyrune") await setRuntime("kyrune_last_good_model",model);
-  log("ai_batch_processed",{analyzed,quota:usedNow,provider,model});
-  return {analyzed,quota:usedNow,provider,model};
+  log("ai_batch_processed",{analyzed,quota:usedNow,quotaProvider,provider,model,elapsedMs:Date.now()-startedAt});
+  await recordPipelineMetric("ai_batch",{provider,model,elapsedMs:Date.now()-startedAt,score:analyzed?confidenceTotal/analyzed:null,details:{analyzed,batchSize:safePosts.length,quota:usedNow,quotaProvider}});
+  return {analyzed,quota:usedNow,provider,model,quotaProvider};
 }
 async function sendTelegram(botToken,chatId,text,replyToMessageId=null) {
   if(!botToken)throw new Error("Telegram bot token missing");
