@@ -924,7 +924,10 @@ function hasEditorialSourceAssessment(item={}) {
   const attribution=String(item.source_attribution||"").trim();
   if(!RBN_SOURCE_TYPES.has(sourceType)||!RBN_CLAIM_STATUSES.has(claimStatus))return false;
   if(sourceType==="unknown"||["single_source_unverified","unclear"].includes(claimStatus)||!attribution||/^(?:unknown|неизвестно|не установлен|нет данных)$/i.test(attribution))return false;
-  if(claimStatus==="attributed_claim"&&!hasAttributionMarker(String(item.headline||"")+" "+String(item.summary||"")))return false;
+  const attributedText=String(item.headline||"")+" "+String(item.summary||"");
+  if(claimStatus==="attributed_claim"&&!hasAttributionMarker(attributedText))return false;
+  if(["social_media","repost_or_screenshot"].includes(sourceType)&&
+    (claimStatus!=="attributed_claim"||!hasAttributionMarker(attributedText)))return false;
   return true;
 }
 function isAdministrativeTestContent(value) {
