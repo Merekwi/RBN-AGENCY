@@ -159,6 +159,20 @@ test("source assessment requires an identifiable source and attribution for clai
     claim_status: "unclear",
     source_attribution: ""
   }), false);
+  assert.equal(hasEditorialSourceAssessment({
+    source_type: "social_media",
+    claim_status: "reported_fact",
+    source_attribution: "Официальный аккаунт ведомства",
+    headline: "Ведомство опубликовало сообщение",
+    summary: "В сообщении говорится о происшествии."
+  }), false);
+  assert.equal(hasEditorialSourceAssessment({
+    source_type: "repost_or_screenshot",
+    claim_status: "attributed_claim",
+    source_attribution: "Министерство обороны Беларуси",
+    headline: "Минобороны Беларуси заявило о полёте самолёта",
+    summary: "По данным ведомства, борт находился у границы более часа."
+  }), true);
 });
 
 test("test and draft messages are rejected as administrative content", () => {
