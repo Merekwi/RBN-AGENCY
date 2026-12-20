@@ -2508,7 +2508,11 @@ async function scheduleQueuedPosts() {
       ), base AS (
         SELECT GREATEST(
           now()+interval '10 seconds',
-          COALESCE(MIN(scheduled_at) FILTER (WHERE status='scheduled' AND scheduled_at>now()+interval '60 seconds'),now()+interval '10 seconds')
+          COALESCE(
+            MIN(scheduled_at) FILTER (WHERE status='scheduled' AND scheduled_at<=now()+interval '60 seconds'),
+            MIN(scheduled_at) FILTER (WHERE status='scheduled' AND scheduled_at>now()+interval '60 seconds'),
+            now()+interval '10 seconds'
+          )
         ) AS first_at
         FROM public.news_posts
       )
@@ -2715,9 +2719,7 @@ async function runAiBacklogTick() {
   }
   try {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
-    const initialOpenQuota=await getQuota("openrouter");
-    const initialKyruneQuota=await getQuota("kyrune");
-    const initialBaseQuota=await getQuota("kyrune_base");
+    const initialOpenQuota=await getQuota("openrouter"),initialKyruneQuota=await getQuota("kyrune"),initialBaseQuota=await getQuota("kyrune_base");
     const totalQuota=initialOpenQuota.used+initialKyruneQuota.used+initialBaseQuota.used;
     if(totalQuota>=DAILY_AI_LIMIT) {
       log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:initialOpenQuota.used,kyruneMini:initialKyruneQuota.used,kyruneBase:initialBaseQuota.used,remaining:remainingBefore});
@@ -2736,11 +2738,12 @@ async function runAiBacklogTick() {
     const modelOrder=kyruneModelOrder("news_analysis_editorial",preferredModel);
     const miniPauseRaw=await getRuntime("kyrune_pool_paused_until");
     const basePauseRaw=await getRuntime("kyrune_base_pool_paused_until");
+    const providerPauseRaw=await getRuntime("kyrune_provider_paused_until");
     let miniPauseUntil=miniPauseRaw?Date.parse(miniPauseRaw):0;
     let basePauseUntil=basePauseRaw?Date.parse(basePauseRaw):0;
     let miniBlocked=Number.isFinite(miniPauseUntil)&&miniPauseUntil>Date.now();
     let baseBlocked=Number.isFinite(basePauseUntil)&&basePauseUntil>Date.now();
-    let providerBlocked=false;
+    let providerBlocked=Boolean(providerPauseRaw&&Date.parse(providerPauseRaw)>Date.now());
     let passes=0,totalAnalyzed=0,providerUsed="none";
     const batches=[];
     let lastFailure="";
