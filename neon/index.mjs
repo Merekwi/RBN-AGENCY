@@ -916,14 +916,14 @@ function normalizeEventDate(value) {
 const RBN_SOURCE_TYPES=new Set(["official_primary","news_agency","media_report","social_media","repost_or_screenshot","unknown"]);
 const RBN_CLAIM_STATUSES=new Set(["reported_fact","attributed_claim","single_source_unverified","unclear"]);
 function hasAttributionMarker(value) {
-  return /(?<![\p{L}\p{N}_])(?:по данным|по информации|по словам|согласно|как заявил|как заявила|как заявили|заявил|заявила|заявили|утверждает|утверждают|сообщил|сообщила|сообщили|в заявлении|в публикации утверждается|как следует из заявления)(?![\p{L}\p{N}_])/iu.test(String(value||""));
+  return /(?<![\p{L}\p{N}_])(?:по данным|по информации|по словам|согласно|заявил(?:а|о|и)?|утверждает|утверждают|сообщил(?:а|о|и)?|отметил(?:а|о|и)?|пояснил(?:а|о|и)?|в заявлении|в публикации утверждается|как следует из заявления)(?![\p{L}\p{N}_])/iu.test(String(value||""));
 }
 function hasEditorialSourceAssessment(item={}) {
   const sourceType=String(item.source_type||"").trim();
   const claimStatus=String(item.claim_status||"").trim();
   const attribution=String(item.source_attribution||"").trim();
   if(!RBN_SOURCE_TYPES.has(sourceType)||!RBN_CLAIM_STATUSES.has(claimStatus))return false;
-  if(sourceType==="unknown"||!attribution||/^(?:unknown|неизвестно|не установлен|нет данных)$/i.test(attribution))return false;
+  if(sourceType==="unknown"||["single_source_unverified","unclear"].includes(claimStatus)||!attribution||/^(?:unknown|неизвестно|не установлен|нет данных)$/i.test(attribution))return false;
   if(claimStatus==="attributed_claim"&&!hasAttributionMarker(String(item.headline||"")+" "+String(item.summary||"")))return false;
   return true;
 }
