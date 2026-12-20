@@ -1931,6 +1931,7 @@ function commonsCaptureDate(metadata) {
 function commonsSemanticTokens(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е");
   const rules=[
+    [/праздн|нерабоч|выходн|каникул|новогод|holiday|christmas|new year/,"holiday holidays public holiday calendar New Year Christmas celebration festive winter"],
     [/лжемед|фальшив.*мед|поддельн.*скор|мошен|аферш|обман/,"fraud scam fake ambulance paramedic emergency medical services"],
     [/врач|медик|медици|здравоохран|скорая|фельдшер|больниц|пациент|клиник/,"ambulance paramedic doctor hospital medical emergency services healthcare"],
     [/вакцин|эпидем|вирус|грипп|ковид|инфекц|заболеван/,"public health vaccine disease hospital"],
