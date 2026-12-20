@@ -2303,6 +2303,15 @@ async function findOpenverseNewsPhoto(post) {
   }
 }
 
+function appendPhotoCredit(caption,provider,licenseCode,landingUrl,licenseUrl) {
+  const sourceLabel=provider==="Wikimedia Commons"?"WIKI":"OPENVERSE";
+  const sourceLink=landingUrl?"<a href='"+htmlEscape(landingUrl)+"'>"+sourceLabel+"</a>":sourceLabel;
+  const licenceLink=licenseUrl?"<a href='"+htmlEscape(licenseUrl)+"'>"+htmlEscape(licenseCode)+"</a>":htmlEscape(licenseCode);
+  const line=sourceLink+" · "+licenceLink;
+  const result=String(caption||"").trim()+"\n\n"+line;
+  return result.length<=1024?result:null;
+}
+
 function openversePhotoCaption(post,photo,urgent=false) {
   const code=photo.license==="cc0"?"CC0":"PD";
   return appendPhotoCredit(formatPhotoCaption(post,urgent),"Openverse",code,photo.landingUrl,photo.licenseUrl)||formatPhotoCaption(post,urgent);
