@@ -16,7 +16,9 @@ const KYRUNE_AI_BATCH = 6;
 const OPENROUTER_DAILY_LIMIT = 45;
 // Adaptive ceiling for the six-key shared ERO pool; provider-side exhaustion still stops requests.
 const KYRUNE_POOL_DAILY_LIMIT = 600;
-const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT;
+const KYRUNE_BASE_MODEL_DAILY_LIMIT = 60;
+// Soft ceiling for the shared base-model pool; Kyrune's gateway remains authoritative.
+const DAILY_AI_LIMIT = OPENROUTER_DAILY_LIMIT + KYRUNE_POOL_DAILY_LIMIT + KYRUNE_BASE_MODEL_DAILY_LIMIT;
 const KYRUNE_PUBLIC_CHAT_URL = "https://br-divine-mud-bg4yk8bu-eroapi.compute.c-9.eu-central-1.aws.neon.tech/api/ero/public-chat";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const CLOUDFLARE_IMAGE_DAILY_LIMIT = 20;
@@ -773,13 +775,36 @@ function normalizeAiResult(content,posts) {
   return {...(Array.isArray(parsed)?{}:parsed),items:normalized};
 }
 async function getQuota(provider="openrouter") {
-  const prefix=provider==="kyrune"?"kyrune_pool_daily_":"openrouter_daily_";
+  const prefix=provider==="kyrune"?"kyrune_pool_daily_":provider==="kyrune_base"?"kyrune_base_pool_daily_":"openrouter_daily_";
   const key=prefix+new Date().toISOString().slice(0,10);
   const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
   return {key,used:rows.length?Number(rows[0].value)||0:0};
 }
 async function setQuota(key,value) {
   await query("INSERT INTO public.news_runtime_state(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()",[key,String(value)]);
+}
+function kyruneModelOrder(task="news_analysis_editorial",preferredModel="") {
+  const profiles={
+    news_analysis_editorial:[
+      "kyrune-mini-1.0-free","glm-5.3-flash","qwen-3.5-27b","deepseek-v4-flash-0731",
+      "minimax-m3.1-flash","kimi-k2.6","glm-5.3","deepseek-v3.2"
+    ],
+    event_verification:[
+      "deepseek-v3.2","kimi-k2.6","glm-5.3","deepseek-v4-flash-0731",
+      "qwen-3.5-27b","kyrune-mini-1.0-free"
+    ]
+  };
+  const base=profiles[task]||profiles.news_analysis_editorial;
+  const preferred=String(preferredModel||"").trim();
+  if(!preferred||preferred==="kyrune-mini-1.0-free")return [...base];
+  return [base[0],preferred,...base.slice(1).filter(model=>model!==preferred)];
+}
+function kyruneQuotaBucket(model) {
+  return String(model||"")==="kyrune-mini-1.0-free"?"kyrune":"kyrune_base";
+}
+function nextUtcQuotaReset(now=Date.now()) {
+  const date=new Date(now);
+  return new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate()+1,0,5,0)).toISOString();
 }
 function meaningfulWords(value) {
   return String(value||"").toLowerCase().replace(/ё/g,"е").match(/[a-zа-я]{3,}/giu)||[];
@@ -817,49 +842,101 @@ function isNonRussianEditorialItem(item) {
     return latin.length>=field.min&&latin.length/Math.max(1,latin.length+cyrillic.length)>=0.58;
   });
 }
-function normalizeNewsTopic(value,headline="",summary="") {
-  const content=(String(headline||"")+" "+String(summary||"")).toLowerCase().replace(/ё/g,"е");
-  const proposed=String(value||"").toLowerCase().replace(/ё/g,"е");
-  if(/метро|метрополитен|subway|underground/i.test(content)&&/правил|провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(content)) return "Транспорт";
-  if(/домашн.{0,14}насил|сексуальн.{0,12}насил|обвинил.{0,50}(?:насил|напад)|прокуратур.{0,50}обвини|уголовн.{0,12}дел|приговор|судебн.{0,12}иск/.test(content)) return "Право и суды";
-  if(/грипп|орви|симптом.{0,24}(?:болезн|заболеван|инфекц)|вирусолог|эпидем|вакцин|инфекционн.{0,12}заболеван|медицинск.{0,12}помощ/.test(content)) return "Здоровье";
-  if(/сокращ.{0,24}рабоч.{0,12}дн|рабоч.{0,12}дн.{0,24}сокращ|шестидневн.{0,12}недел|выходн.{0,12}дн|рабоч.{0,12}недел/.test(content)) return "Общество";
-  if(/спорт|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол|матч.{0,18}(?:чемпионат|турнир)|чемпионат.{0,18}(?:мира|россии|европы)/.test(content)) return "Спорт";
-  if(/пожар|fire|авари[яи]|accident|incident|происшеств|дтп|взрыв|эвакуац|rescue|спасател|криминал/.test(content)) return "Происшествия";
-  if(/искусственн.{0,8}интеллект|\bии\b|\bai\b|openai|anthropic|deepmind|нейросет|машинн.{0,10}обучен|кибератак|хакер|уязвимост.{0,20}(?:программ|приложен|систем)/.test(content)) return "Наука и технологии";
-  if(/протест|митинг|демонстрац|забастов|protest|demonstration|rally/.test(content)) {
-    return /правительств|премьер|министр|парламент|президент|выбор|government|prime minister|parliament|election/.test(content)?"Политика":"Общество";
-  }
-  if(/наук|science|технолог|technolog|исследован|космос|astronomy/.test(content)) return "Наука и технологии";
-  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним|налог|ндфл|биржев.{0,10}акци|акци.{0,18}(?:компан|эмитент|котиров|инвест|стоим|рост|паден)|доход.{0,14}(?:евро|рубл|доллар)/.test(content)) return "Экономика и бизнес";
-  if(/культур|culture|music|музык|кино|film|театр|искусств|литератур/.test(content)) return "Культура";
-  if(/образован|education|школ|университет|студент|экзамен|егэ/.test(content)) return "Образование";
-  if(/здоров|health|медицин|hospital|врач|лекарств|болезн|заболеван/.test(content)) return "Здоровье";
-  if(/транспорт|transport|авиац|airport|аэропорт|железнодорож|railway|поезд|автобус|метро/.test(content)) return "Транспорт";
-  if(/погод|weather|климат|температур|шторм|ураган|снегопад|наводнен/.test(content)) return "Погода";
-  if(/право|law|court|суд|закон|законопроект|прокуратур|следств|арест|приговор|обвинен/.test(content)) return "Право и суды";
-  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(content)) return "Политика";
-  if(/общество|society|обществен|жител|миграц|мигрант|пенси|труд|работник|жкх|коммунал|социал/.test(content)) return "Общество";
-  if(/спорт|sport|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол/.test(proposed)) return "Спорт";
-  if(/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|military|военн|армия|оборона|security|безопасност|войн|конфликт|санкц/.test(proposed)) return "Политика";
-  if(/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним/.test(proposed)) return "Экономика и бизнес";
-  if(/образован|education|школ|университет|студент|экзамен/.test(proposed)) return "Образование";
-  if(/культур|culture|music|музык|кино|film|театр|искусств|литератур/.test(proposed)) return "Культура";
-  if(/здоров|health|медицин|hospital|врач|лекарств|эпидем/.test(proposed)) return "Здоровье";
-  if(/право|law|court|суд|закон|прокуратур|следств|арест|приговор/.test(proposed)) return "Право и суды";
-  if(/происшеств|crime|криминал|пожар|авари|дтп|взрыв/.test(proposed)) return "Происшествия";
-  if(/транспорт|transport|airport|аэропорт|поезд|автобус|метро/.test(proposed)) return "Транспорт";
-  if(/погод|weather|климат|шторм|ураган|снег/.test(proposed)) return "Погода";
-  if(/общество|society|обществен|жител|миграц|пенси|труд|работник|социал/.test(proposed)) return "Общество";
-  const original=String(value||"").replace(/\s+/g," ").trim();
-  if(original&&/[А-Яа-яЁё]/.test(original)) return original.slice(0,48);
-  return "Новости";
+function normalizeNewsTopic(value,headline="",summary="",sourceBody="") {
+  const aliases=[
+    ["Происшествия",/происшеств|incident|emergency|crime|катастроф|пожар/i],
+    ["Политика",/полит|politic|government|правительств|выбор|election|парламент|президент|дипломат|военн|армия|оборона|войн|конфликт|санкц/i],
+    ["Экономика и бизнес",/эконом|econom|business|бизнес|рынок|market|инфляц|инвестиц|компани|предприним|налог|финанс|банк|бирж/i],
+    ["Спорт",/спорт|sport|football|soccer|hockey|basketball|tennis|волейбол|хоккей|футбол|турнир|чемпионат/i],
+    ["Культура",/культур|culture|music|музык|кино|film|театр|искусств|литератур|концерт|выставк/i],
+    ["Наука и технологии",/наук|science|технолог|technolog|исследован|космос|astronomy|искусственн.{0,8}интеллект|нейросет|кибер|хакер/i],
+    ["Транспорт",/транспорт|transport|авиац|airport|аэропорт|железнодорож|railway|поезд|автобус|трамвай|метро|вокзал|перевоз|проезд|маршрут/i],
+    ["Погода",/погод|weather|климат|температур|шторм|ураган|снегопад|наводнен|ливен/i],
+    ["Образование",/образован|education|школ|университет|студент|экзамен|егэ|учебн/i],
+    ["Здоровье",/здоров|health|медицин|hospital|врач|лекарств|болезн|заболеван|эпидем|вакцин/i],
+    ["Право и суды",/право|law|court|суд|закон|законопроект|прокуратур|следств|арест|приговор|обвинен/i],
+    ["Общество",/общество|society|обществен|жител|миграц|мигрант|пенси|труд|работник|жкх|коммунал|социал/i]
+  ];
+  const canonical=value=>{
+    const raw=String(value||"").trim().toLocaleLowerCase("ru-RU").replace(/ё/g,"е");
+    if(!raw)return "";
+    const exact={
+      "incident":"Происшествия","incidents":"Происшествия","происшествия":"Происшествия",
+      "politics":"Политика","political":"Политика","политика":"Политика",
+      "economy":"Экономика и бизнес","business":"Экономика и бизнес","экономика":"Экономика и бизнес","экономика и бизнес":"Экономика и бизнес",
+      "sport":"Спорт","sports":"Спорт","спорт":"Спорт","culture":"Культура","культура":"Культура",
+      "science":"Наука и технологии","technology":"Наука и технологии","наука":"Наука и технологии","наука и технологии":"Наука и технологии",
+      "transport":"Транспорт","транспорт":"Транспорт","weather":"Погода","погода":"Погода",
+      "education":"Образование","образование":"Образование","health":"Здоровье","здоровье":"Здоровье",
+      "law":"Право и суды","justice":"Право и суды","право и суды":"Право и суды","society":"Общество","общество":"Общество"
+    };
+    if(exact[raw])return exact[raw];
+    return aliases.find(([topic,pattern])=>pattern.test(raw))?.[0]||"";
+  };
+  const proposed=canonical(value);
+  const fields=[
+    {text:String(headline||""),weight:4},
+    {text:String(summary||""),weight:2},
+    {text:String(sourceBody||"").slice(0,2400),weight:0.5}
+  ].map(field=>({...field,text:field.text.toLocaleLowerCase("ru-RU").replace(/ё/g,"е")}));
+  const scores=aliases.map(([topic,pattern])=>({
+    topic,score:fields.reduce((total,field)=>{
+      const matches=field.text.match(new RegExp(pattern.source,"giu"))||[];
+      return total+Math.min(3,matches.length)*field.weight;
+    },0)
+  })).sort((a,b)=>b.score-a.score);
+  const best=scores[0],proposedScore=scores.find(item=>item.topic===proposed)?.score||0;
+  if(proposed&&(!best||best.topic===proposed||best.score<proposedScore+2.5))return proposed;
+  if(best&&best.score>=3)return best.topic;
+  return proposed||"Новости";
 }
+
+function confidenceValue(value,fallback=0.65) {
+  let number=Number(value);
+  if(!Number.isFinite(number))number=fallback;
+  if(number>1&&number<=100)number/=100;
+  return Math.max(0,Math.min(1,number));
+}
+function normalizeEventEntities(raw) {
+  const source=raw&&typeof raw==="object"&&!Array.isArray(raw)?raw:{};
+  const normalizeList=value=>{
+    const values=Array.isArray(value)?value:typeof value==="string"?value.split(/[,;|]/):[];
+    return [...new Set(values.map(item=>String(item||"").replace(/\s+/g," ").trim()).filter(item=>item.length>=2&&item.length<=100))].slice(0,12);
+  };
+  return {
+    people:normalizeList(source.people||source.persons),
+    organizations:normalizeList(source.organizations||source.orgs),
+    locations:normalizeList(source.locations||source.places),
+    objects:normalizeList(source.objects||source.subjects)
+  };
+}
+function normalizeEventDate(value) {
+  const raw=String(value||"").trim();
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(raw))return null;
+  const date=new Date(raw+"T00:00:00.000Z");
+  return Number.isNaN(date.getTime())||date.toISOString().slice(0,10)!==raw?null:raw;
+}
+function buildEventFingerprint(event) {
+  const confidence=confidenceValue(event?.event_confidence,0);
+  const title=String(event?.event_title||"").trim();
+  const action=String(event?.event_action||"").trim();
+  const type=String(event?.event_type||"").trim().toLowerCase();
+  const place=String(event?.event_place||"").trim().toLowerCase();
+  const entities=normalizeEventEntities(event?.event_entities);
+  const named=[...entities.people,...entities.organizations,...entities.locations].map(value=>value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim()).filter(Boolean).sort();
+  const meaningful=[...new Set([...meaningfulWords(title),...meaningfulWords(action)].filter(word=>word.length>=4))].sort();
+  if(confidence<0.58||meaningful.length<3||(!named.length&&!place))return null;
+  const date=normalizeEventDate(event?.event_date)||"";
+  const parts=[type,place,date,named.join(","),meaningful.slice(0,14).join(",")].filter(Boolean);
+  if(parts.length<3)return null;
+  return createHash("sha256").update(parts.join("|")).digest("hex").slice(0,48);
+}
+
 function analysisPrompt(posts) {
   return [
     "Ты выпускающий редактор новостного Telegram-агентства. Выпускай короткие, содержательные и живые новостные карточки, а не статьи, аналитические доклады или пересказ всего исходного поста.",
     "ЯЗЫК ПУБЛИКАЦИИ — ТОЛЬКО РУССКИЙ: независимо от языка источника все редакционные поля headline, summary, why_it_matters, topic, regions, claims и uncertainties пиши естественным русским языком. Англоязычные сообщения переводи и пересказывай по-русски. Не оставляй английские заголовки или абзацы. Сохраняй написание имён, официальных названий, брендов и общепринятых аббревиатур, но весь остальной текст должен быть русским. Не добавляй и не меняй факты.",
-    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean). Не пропускай id.",
+    "Верни строго один валидный JSON-объект без Markdown, пояснений и текста до или после него. Внутри — массив items. Для каждого входного id верни ровно один объект с полями: id (число), is_news (boolean), importance (0..10), urgency (normal|urgent), topic (короткая строка), regions (массив строк), headline, summary, why_it_matters, certainty (high|medium|low), claims, uncertainties, corroborating_sources (число), duplicate_of (id или null), should_publish (boolean), event_title, event_type, event_action, event_place, event_date (YYYY-MM-DD или null), event_entities (объект с массивами people, organizations, locations, objects), event_confidence (0..1), classification_confidence (0..1), editorial_confidence (0..1). Не пропускай id.",
     "РЕДАКЦИОННЫЙ СТИЛЬ: пиши естественно, как редакция крупного современного информационного агентства. Меняй ритм, порядок деталей и формулировки. Не используй один и тот же шаблон вступления. Иногда начинай с главного события, иногда с решения, цифры или последствия — только если они есть в источнике. Заголовок ясный и цепкий, без кликбейта, обычно 6-14 слов и не длиннее 100 символов. headline и summary обязательны для каждой публикуемой новости: не оставляй их пустыми и не используй заглушки «Новостное сообщение» или «Без заголовка». Если из источника нельзя составить конкретный заголовок и содержательную сводку, выставь should_publish=false и is_news=false.",
     "ДЛИНА: summary — обычно одно короткое предложение на 110-220 символов, максимум 280. Для сложного события допустимы два предложения, но не ради объёма. Сразу сообщай суть и 1-2 важные детали. Убирай предысторию, повторы заголовка и общие фразы. why_it_matters — необязательная дополнительная мысль до 95 символов; оставляй пустым, если она ничего нового не добавляет.",
     "САМОЕ ВАЖНОЕ: заголовок не является содержанием новости. summary обязан раскрыть сам факт и ответить на главный вопрос заголовка. Если заголовок спрашивает «сохранится ли», «что произошло», «почему» или «когда», в summary дай конкретный ответ из текста сообщения: прогноз, решение, результат, цифры, сроки, место, участников или последствия — если они есть в источнике. Не пиши «синоптик рассказал/прокомментировал», когда в источнике есть сам прогноз.",
@@ -868,7 +945,8 @@ function analysisPrompt(posts) {
     "НЕ ПИШИ: «В этой статье», «Что известно», «Почему это важно» как повторяющиеся рубрики, длинные лиды, выводы от себя, риторические вопросы, канцелярит и клише вроде «ситуация продолжает развиваться», если источник этого не сообщает. Не превращай каждую новость в одинаковую карточку с одинаковыми оборотами.",
     "ТОЧНОСТЬ: используй только факты из переданных сообщений. Не выдумывай имена, цифры, даты, мотивы, последствия или детали. Отделяй факт публикации заявления от истинности заявления. Слова чиновника, армии, ведомства или стороны конфликта обязательно атрибутируй как заявление этой стороны. Не пиши «подтверждено», если независимые источники в наборе не подтверждают одно событие.",
     "Это широкая лента новостей, а не лента внешней политики. Равномерно замечай локальные и общенациональные события: происшествия, транспорт, погоду, экономику, бизнес, рынок, общество, суды, образование, здоровье, науку, технологии, культуру и спорт, а также международные события. Не отдавай международной политике автоматический приоритет. Поле topic всегда пиши по-русски и выбирай одну короткую категорию: Происшествия, Политика, Экономика и бизнес, Спорт, Культура, Наука и технологии, Транспорт, Погода, Образование, Здоровье, Право и суды или Общество. Не делай topic равным стране или общему слову «Международные события», если есть конкретная тема. Не понижай значимость локального события только из-за масштаба. Отсекай рекламу, розыгрыши, промо, обычные авторские мнения, развлекательные анонсы и повторы.",
-    "ПРАВИЛО РУБРИКАЦИИ: материалы о правилах провоза или проноса багажа, ёлок и других предметов в метро, электричке, автобусе, трамвае или другом общественном транспорте всегда относятся к теме «Транспорт». Не ставь «Культура» лишь из-за упоминания ёлок, праздника или украшений. Категорию определяет предмет новости, а не случайное слово в заголовке."",
+    "ПРАВИЛО РУБРИКАЦИИ: выбирай рубрику по главному действию и предмету события. Сначала учитывай заголовок и первые содержательные предложения, затем контекст. Второстепенное упоминание праздника, профессии, страны, организации или отрасли не должно перетягивать классификацию. Не используй одно слово как достаточное основание. При неоднозначности снижай classification_confidence.",
+    "АНАЛИЗ СОБЫТИЯ: выделяй одно главное событие. event_title — короткая нейтральная формулировка; event_type — тип события; event_action — что конкретно произошло; event_place — место, только если оно известно; event_date — дата события, только если она есть в источнике. event_entities разделяй на people, organizations, locations и objects. Не подменяй участников источником публикации и не выводи неизвестную дату из времени публикации. Укажи три оценки от 0 до 1: event_confidence, classification_confidence и editorial_confidence. Низкая уверенность допустима, выдуманная уверенность — нет.",
     "Никогда не добавляй в headline, summary, why_it_matters или другие редакционные поля URL, адреса telegra.ph или graph.org и фразы со ссылками на Telegraph. Ссылку на исходную публикацию добавляет сам бот.",
     "Если несколько сообщений описывают одно событие, пометь повтор через duplicate_of, а у основного сообщения укажи число corroborating_sources. Перепечатки одного заявления не считай независимым подтверждением.",
     "importance 9-10 — исключительное событие для немедленного уведомления; не злоупотребляй срочностью. Важные локальные события обычно 3-7, крупные происшествия 5-9, мелкие бытовые происшествия 1-3.",
@@ -879,45 +957,26 @@ function analysisPrompt(posts) {
 
 
 const STORY_DUPLICATE_STOPWORDS=new Set(["это","как","что","для","при","после","перед","через","около","более","менее","между","также","уже","еще","если","когда","где","который","которая","которые","которое","его","ее","они","она","этот","эта","эти","быть","будет","были","был","была","есть","нет","может","могут","стали","стал","стала","сегодня","вчера","завтра","сейчас","сообщил","сообщила","сообщили","заявил","заявила","заявили","рассказал","рассказала","отметил","отметила","назвал","назвала","объявил","объявила","принял","приняла","решил","решила","начал","начала","планирует","новый","новая","новое","новые","первый","первая","первые","один","одна","одно","несколько","такой","такая","такие","будут","которых","которому","которой","которым","которыми","the","and","for","with","from","this","that","these","those","into","onto","over","under","after","before","about","have","has","had","will","would","could","should","their","there","they","them","been","being","was","were","are","is","not","but","than","then","when","where","what","which","who","why","how","says","said","saying","announced","reports","report","according","latest","new","more","most","some","many","one","two","first","last","today","yesterday","tomorrow"]);
-const STORY_DUPLICATE_GENERIC=new Set(["germany","росси","украин","европ","герман","москв","берлин","belgorod","донецк","belgorod_region","donetsk_region","житель","мирный","погиб","пострадал","ранен","дрон","бпла","атака","атак","удар","обстрел","скор","медик","техник","выезд","полици","поезд","пожар","авари","человек","групп","сообщ","стран","город","област","источ","расслед","дел","заяв","government","police","medical","doctor","ambulance","hospital","train","railway","fire","accident","investigation","report","official","minister","parliament","drone","attack","killed","injured","resident","civilian"]);
+const STORY_DUPLICATE_GENERIC=new Set(["житель","человек","групп","сообщ","стран","город","област","источ","расслед","дел","заяв","government","official","report","investigation","resident","civilian"]);
 function storyTokenSet(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е"),result=new Set();
   for(let token of text.match(/[a-zа-я0-9]{2,}/g)||[]) {
-    if(token==="фрг"||token==="germany"||token==="german"||token.startsWith("герман")||token.startsWith("немец"))token="germany";
-    else if(token.startsWith("лжемед")||token.startsWith("фальшив"))token="fake_medics";
-    else if(token.startsWith("выезж")||token.startsWith("выезд")||token.startsWith("вызов")||token==="callout"||token==="callouts")token="callouts";
-    else if(token.startsWith("скор")||token==="ambulance"||token==="ambulances")token="ambulance";
-    else if(token.startsWith("свал")||token.startsWith("утилиз")||token.startsWith("списан")||token.startsWith("отход")||token==="scrap"||token==="discarded")token="discarded";
-    else if(token.startsWith("оборудован")||token.startsWith("техник")||token.startsWith("прибор")||token.startsWith("аппарат")||token==="equipment")token="equipment";
-    else if(token==="расследуют"||token.startsWith("расследован")||token.startsWith("расслед"))token="investigation";
-    else if(token.startsWith("катетер")||token==="физраствор")token="catheter";
-    else token=token.replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой|а|я|ы|и|е|у|ю|ь)$/u,"");
+    token=token.replace(/(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ых|их|ым|им|ую|юю|ом|ем|ой|ей|ов|ев|ам|ям|ах|ях|ия|ий|ый|ой|а|я|ы|и|е|у|ю|ь)$/u,"");
     if(token.length>=3&&!STORY_DUPLICATE_STOPWORDS.has(token))result.add(token);
   }
-  if(/лжемед|фальшив.{0,24}мед|поддельн.{0,18}мед|fake\\s+(?:medic|paramedic)/i.test(text)&&
-     /фрг|герман|немец|germany|german/i.test(text)&&
-     /скор|выезж|выезд|вызов|ambulance|paramedic/i.test(text)&&
-     /свал|утилиз|списан|отход|оборудован|техник|прибор|аппарат|equipment|scrap/i.test(text)) {
-    result.add("fake_medics_germany_ambulance_incident");
-  }
-  if(/поезд|железнодорож|train|railway/i.test(text)&&/пожар|возгоран|загорел|fire/i.test(text)&&/герман|фрг|germany/i.test(text)&&/\\b400\\b/.test(text))result.add("germany_train_fire_400");
-  if(/хусит|houthis/i.test(text)&&/сауд|saudi/i.test(text)&&/электростан|power\\s+station/i.test(text))result.add("houthis_saudi_powerplants");
-  if(/белгород|belgorod/i.test(text)&&/погиб|убит|killed/i.test(text)&&/(?:fpv|бпла|дрон|drone)/i.test(text)&&/автомобил|машин|car/i.test(text))result.add("belgorod_fpvd_car_fatality");
-  if(/непал|nepal/i.test(text)&&/миротворц|peacekeeper/i.test(text)&&/израил|israel/i.test(text)&&/сир|syria/i.test(text)&&/погиб|гибел|killed|dead/i.test(text))result.add("nepal_israel_syria_peacekeepers_attack");
-  if(/нетаньяху|netanyahu/i.test(text)&&/гади|эйзенкот|eisenkot/i.test(text)&&/тель.?авив|tel.?aviv/i.test(text)&&/митинг|протест|protest|rally/i.test(text))result.add("netanyahu_eisenkot_telaviv_rally");
   return result;
 }
+
 function storyLocationSet(value) {
-  const text=String(value||"").toLowerCase().replace(/ё/g,"е"),out=new Set();
-  const rules=[
-    [/белгород|belgorod/,"belgorod_region"],[/днр|донецк|donetsk/,"donetsk_region"],[/франц|france/,"france"],
-    [/сауд|saudi/,"saudi_arabia"],[/йемен|yemen/,"yemen"],[/герман|фрг|germany/,"germany"],
-    [/украин|ukraine/,"ukraine"],[/росси|russia/,"russia"],[/москв|moscow/,"moscow"],
-    [/петербург|saint petersburg/,"saint_petersburg"],[/израил|israel/,"israel"],[/иран|iran/,"iran"]
-  ];
-  for(const [pattern,place] of rules)if(pattern.test(text))out.add(place);
+  const parts=String(value||"").toLowerCase().replace(/ё/g,"е").split(/[,;|/]+/).map(part=>part.trim()).filter(Boolean);
+  const out=new Set();
+  for(const part of parts) {
+    const words=meaningfulWords(part).filter(word=>word.length>=4&&!STORY_DUPLICATE_GENERIC.has(word));
+    if(words.length)out.add(words.slice(0,4).join("_"));
+  }
   return out;
 }
+
 function storyOutcome(value) {
   const text=String(value||"").toLowerCase().replace(/ё/g,"е");
   const death=/погиб|погибш|убит|скончал|умер|killed|dead|fatalit/i.test(text);
@@ -956,6 +1015,7 @@ function findDuplicateStory(post,candidates) {
   let best=null;
   for(const candidate of candidates) {
     if(String(candidate.id)===String(post.id))continue;
+    if(post.event_key&&candidate.event_key&&String(post.event_key)===String(candidate.event_key))return {id:candidate.id,score:100,reason:"same_event_fingerprint"};
     const otherTime=new Date(candidate.posted_at||0).getTime();
     if(Number.isFinite(postTime)&&Number.isFinite(otherTime)&&Math.abs(postTime-otherTime)>5*24*60*60*1000)continue;
     const otherUrl=normalizedStoryUrl(candidate.url);
@@ -968,8 +1028,6 @@ function findDuplicateStory(post,candidates) {
     const metricTypesOverlap=[...metricTypes].some(type=>otherMetricTypes.has(type));
     if(metricTypes.size&&otherMetricTypes.size&&!metricTypesOverlap) continue;
     const shared=storyOverlap(tokens,otherTokens);
-    const specialTags=["fake_medics_germany_ambulance_incident","germany_train_fire_400","houthis_saudi_powerplants","belgorod_fpvd_car_fatality","nepal_israel_syria_peacekeepers_attack","netanyahu_eisenkot_telaviv_rally"];
-    if(specialTags.some(tag=>shared.shared.includes(tag)))return {id:candidate.id,score:100,reason:"same_specific_event"};
     if(locations.size&&otherLocations.size&&!locations.has([...otherLocations][0])&&![...locations].some(x=>otherLocations.has(x)))continue;
     if((outcome==="fatal_only"&&otherOutcome==="injury_only")||(outcome==="injury_only"&&otherOutcome==="fatal_only"))continue;
     const titleOverlap=storyOverlap(storyTokenSet(title),storyTokenSet(otherTitle));
@@ -990,7 +1048,7 @@ function findDuplicateStory(post,candidates) {
   return best;
 }
 async function pruneRecentDuplicates() {
-  const rows=await query("SELECT id,source,message_id,posted_at,status,headline,summary,text,url,regions FROM public.news_posts WHERE status IN ('new','queued','scheduled','urgent_pending','publishing','published') AND posted_at>=now()-interval '5 days' ORDER BY posted_at ASC,id ASC LIMIT 700");
+  const rows=await query("SELECT id,source,message_id,posted_at,status,headline,summary,text,url,regions,event_key,event_title,event_type,event_place,event_date,event_action,event_entities FROM public.news_posts WHERE status IN ('new','queued','scheduled','urgent_pending','publishing','published') AND posted_at>=now()-interval '5 days' ORDER BY posted_at ASC,id ASC LIMIT 900");
   const canonical=rows.filter(row=>row.status==="published"||row.status==="publishing");
   const pending=rows.filter(row=>row.status!=="published"&&row.status!=="publishing");
   let skipped=0;
@@ -1060,9 +1118,12 @@ function sourceFallbackIsRussian(value) {
   return letters.length>=50&&cyrillic.length/Math.max(1,letters.length)>=0.58;
 }
 async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=null) {
-  const quota=await getQuota(provider);
-  const providerLimit=provider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
-  if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,reason:"daily_limit"};}
+  const model=provider==="kyrune"?(modelOverride||"kyrune-mini-1.0-free"):(config.model||DEFAULT_MODEL);
+  const quotaProvider=provider==="kyrune"?kyruneQuotaBucket(model):provider;
+  const startedAt=Date.now();
+  const quota=await getQuota(quotaProvider);
+  const providerLimit=quotaProvider==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:quotaProvider==="kyrune_base"?KYRUNE_BASE_MODEL_DAILY_LIMIT:OPENROUTER_DAILY_LIMIT;
+  if (quota.used>=providerLimit) {log("ai_provider_quota_reached",{provider,quotaProvider,model,used:quota.used,limit:providerLimit});return {analyzed:0,quota:quota.used,provider,model,reason:"daily_limit"};}
   const batchLimit=provider==="kyrune"?KYRUNE_AI_BATCH:MAX_AI_BATCH;
   await pruneRecentDuplicates();
   const posts=await query("SELECT id,source,source_title,text,posted_at,url,media_url,video_url,video_urls,telegraph_url,telegraph_image_url FROM public.news_posts WHERE status='new' ORDER BY posted_at ASC,id ASC LIMIT "+batchLimit);
@@ -1086,7 +1147,6 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     {role:"system",content:"Ты аккуратный аналитик новостей. Никаких выдуманных фактов. Ответ строго JSON."},
     {role:"user",content:analysisPrompt(safePosts)},
   ];
-  const model=provider==="kyrune"?(modelOverride||"kyrune-mini-1.0-free"):(config.model||DEFAULT_MODEL);
   const content=provider==="kyrune"
     ? await kyrunePoolChat(messages,model)
     : await openRouterChat(apiKey,model,messages,9000);
@@ -1095,7 +1155,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     result=normalizeAiResult(content,safePosts);
   } catch(parseError) {
     if(provider!=="kyrune") throw parseError;
-    const retryQuota=await getQuota(provider);
+    const retryQuota=await getQuota(quotaProvider);
     if(retryQuota.used>=providerLimit) throw parseError;
     log("kyrune_invalid_output_retry",{error:String(parseError.message||parseError).slice(0,180),responsePreview:String(content||"").slice(0,180)});
     await setQuota(retryQuota.key,retryQuota.used+1);
@@ -1109,7 +1169,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   }
   const languageIssues=result.items.filter(isNonRussianEditorialItem);
   if(languageIssues.length) {
-    const latestQuota=await getQuota(provider);
+    const latestQuota=await getQuota(quotaProvider);
     if(latestQuota.used<providerLimit) {
       await setQuota(latestQuota.key,latestQuota.used+1);
       const correctionMessages=[
@@ -1132,8 +1192,68 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       log("ai_russian_language_retry_skipped_quota",{provider,requested:languageIssues.length,used:latestQuota.used,limit:providerLimit});
     }
   }
+  // Low-confidence stories receive one independent second-model review before the final publication gate.
+  let secondaryReview={attempted:0,accepted:0,model:null};
+  if(provider==="kyrune") {
+    const currentById=new Map(result.items.map(item=>[Number(item.id),item]));
+    const fallbackByCertainty=item=>String(item?.certainty||"").toLowerCase()==="high"?0.86:
+      String(item?.certainty||"").toLowerCase()==="medium"?0.68:0.38;
+    const uncertain=safePosts.filter(post=>{
+      const item=currentById.get(Number(post.id))||{};
+      return Math.min(
+        confidenceValue(item.event_confidence,fallbackByCertainty(item)),
+        confidenceValue(item.classification_confidence,fallbackByCertainty(item)),
+        confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
+      )<0.55;
+    }).slice(0,4);
+    if(uncertain.length) {
+      const verifier=kyruneModelOrder("event_verification",model).find(candidate=>candidate!==model);
+      const reviewQuotaType=kyruneQuotaBucket(verifier);
+      const reviewQuota=await getQuota(reviewQuotaType);
+      const reviewLimit=reviewQuotaType==="kyrune"?KYRUNE_POOL_DAILY_LIMIT:KYRUNE_BASE_MODEL_DAILY_LIMIT;
+      if(verifier&&reviewQuota.used<reviewLimit) {
+        const ids=new Set(uncertain.map(post=>Number(post.id)));
+        const preliminary=result.items.filter(item=>ids.has(Number(item.id)));
+        const reviewMessages=[
+          {role:"system",content:"Ты независимый выпускающий редактор и проверяющий событий. Не доверяй автоматически первому анализу. Сверяй все выводы только с исходным текстом. Если данных недостаточно, снижай уверенность и запрещай публикацию. Верни строго JSON."},
+          {role:"user",content:analysisPrompt(uncertain)},
+          {role:"assistant",content:JSON.stringify({items:preliminary})},
+          {role:"user",content:"Проведи независимую повторную проверку каждого материала. Проверь главное событие, участников, организацию, географию, дату, действие и основную рубрику. Найди противоречия и ошибки в первом анализе. Не соглашайся с ним без проверки. Верни для каждого id полный объект по исходной схеме, включая event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence и editorial_confidence. Повышай уверенность только при прямой опоре на исходный текст. Если событие неоднозначно или фактов недостаточно, выставь should_publish=false и certainty=low. Только JSON."}
+        ];
+        try {
+          await setQuota(reviewQuota.key,reviewQuota.used+1);
+          const reviewContent=await kyrunePoolChat(reviewMessages,verifier);
+          const reviewResult=normalizeAiResult(reviewContent,uncertain);
+          const reviewedById=new Map(reviewResult.items.map(item=>[Number(item.id),item]));
+          const merged=result.items.map(original=>{
+            const reviewed=reviewedById.get(Number(original.id));
+            if(!reviewed)return original;
+            const score=item=>(
+              confidenceValue(item.event_confidence,fallbackByCertainty(item))+
+              confidenceValue(item.classification_confidence,fallbackByCertainty(item))+
+              confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
+            )/3;
+            const improved=score(reviewed)>=score(original)+0.04;
+            if(improved)secondaryReview.accepted++;
+            return improved?reviewed:original;
+          });
+          result={...result,items:merged};
+          secondaryReview={...secondaryReview,attempted:uncertain.length,model:verifier};
+          log("ai_secondary_event_review_completed",{provider,model:verifier,attempted:uncertain.length,accepted:secondaryReview.accepted});
+        } catch(reviewError) {
+          secondaryReview={...secondaryReview,attempted:uncertain.length,model:verifier,error:String(reviewError.message||reviewError).slice(0,180)};
+          log("ai_secondary_event_review_failed",{provider,model:verifier,attempted:uncertain.length,error:String(reviewError.message||reviewError).slice(0,180)});
+        }
+      } else {
+        secondaryReview={attempted:uncertain.length,model:verifier||null,skipped:"no_alternate_model_quota"};
+        log("ai_secondary_event_review_skipped",{attempted:uncertain.length,verifier:verifier||null,quotaType:reviewQuotaType,used:reviewQuota.used,limit:reviewLimit});
+      }
+    }
+  }
+  await recordPipelineMetric("secondary_event_review",{provider,model:secondaryReview.model,details:secondaryReview});
   let analyzed=0;
   const byId=new Map(result.items.map(item=>[Number(item.id),item]));
+  let confidenceTotal=0;
   for (const post of safePosts) {
     const item=byId.get(post.id); if (!item) continue;
     const importance=Math.max(0,Math.min(10,Math.round(Number(item.importance)||0)));
@@ -1154,31 +1274,63 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const summaryWeak=editorialSummary.length<80;
     const headlineEcho=repeatsSourceHeadline(sourceFallback.headline,editorialSummary);
     const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
-    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak;
+    const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
+    const fallbackConfidence=certainty==="high"?0.86:certainty==="medium"?0.68:0.38;
+    const eventConfidence=confidenceValue(item.event_confidence,fallbackConfidence);
+    const classificationConfidence=confidenceValue(item.classification_confidence,eventConfidence);
+    const editorialConfidence=confidenceValue(item.editorial_confidence,fallbackConfidence);
+    const lowConfidence=eventConfidence<0.55||classificationConfidence<0.55||editorialConfidence<0.55;
+    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak||lowConfidence;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
-    if(headlineFallback||summaryFallback||languageFallback) log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,languageFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
-    if(editorialRejected) log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,summaryLength:editorialSummary.length});
-    const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
-    const verificationStatus=Number(item.corroborating_sources)>1?"multi_source":"single_source";
-    const fields={topic:normalizeNewsTopic(item.topic,editorialHeadline,editorialSummary),headline:editorialHeadline,
-      summary:editorialSummary,why:languageFallback?"":String(item.why_it_matters||"").slice(0,220),
-      claims:String(item.claims||"").slice(0,1200),uncertainties:String(item.uncertainties||"").slice(0,1200),
-      count:Math.max(1,Number(item.corroborating_sources)||1)};
-    if (item.duplicate_of) {
-      await query("UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,headline=$5,summary=$6,claims=$7,uncertainties=$8,corroborating_sources=$9,verification_status='duplicate',verification_summary='Повтор события из другого сообщения.',status='skipped' WHERE id=$1",
-        [post.id,importance,fields.topic,regions,fields.headline,fields.summary,fields.claims,fields.uncertainties,fields.count]);
+    if(headlineFallback||summaryFallback||languageFallback)log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,languageFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
+    if(editorialRejected)log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,lowConfidence,eventConfidence,classificationConfidence,editorialConfidence,summaryLength:editorialSummary.length});
+    const verificationStatus=lowConfidence?"needs_review":Number(item.corroborating_sources)>1?"multi_source":"single_source";
+    const eventEntities=normalizeEventEntities(item.event_entities||item.entities);
+    const eventTitle=String(item.event_title||"").trim().slice(0,240);
+    const eventType=String(item.event_type||"").trim().slice(0,80);
+    const eventAction=String(item.event_action||item.main_action||"").trim().slice(0,300);
+    const eventPlace=String(item.event_place||item.place||"").trim().slice(0,180);
+    const eventDate=normalizeEventDate(item.event_date);
+    const eventOutcome=String(item.event_outcome||item.primary_outcome||"").trim().slice(0,240);
+    const eventKey=buildEventFingerprint({
+      event_title:eventTitle,event_type:eventType,event_action:eventAction,event_place:eventPlace,event_date:eventDate,
+      event_entities:eventEntities,event_confidence:eventConfidence
+    });
+    const fields={
+      topic:normalizeNewsTopic(item.topic,editorialHeadline,editorialSummary,post.text),
+      headline:editorialHeadline,summary:editorialSummary,
+      why:languageFallback?"":String(item.why_it_matters||"").slice(0,220),
+      claims:String(item.claims||"").slice(0,1200),
+      uncertainties:String(item.uncertainties||"").slice(0,1200),
+      count:Math.max(1,Number(item.corroborating_sources)||1)
+    };
+    confidenceTotal+=eventConfidence;
+    const sharedValues=[
+      eventKey,eventTitle,eventType,eventPlace,eventDate,eventAction,eventOutcome,JSON.stringify(eventEntities),
+      eventConfidence,classificationConfidence,editorialConfidence
+    ];
+    if(item.duplicate_of) {
+      await query(
+        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,headline=$5,summary=$6,claims=$7,uncertainties=$8,corroborating_sources=$9,verification_status='duplicate',verification_summary='Повтор события из другого сообщения.',status='skipped',event_key=$10,event_title=$11,event_type=$12,event_place=$13,event_date=$14::date,event_action=$15,event_outcome=$16,event_entities=$17::jsonb,event_confidence=$18,classification_confidence=$19,editorial_confidence=$20 WHERE id=$1",
+        [post.id,importance,fields.topic,regions,fields.headline,fields.summary,fields.claims,fields.uncertainties,fields.count,...sharedValues]
+      );
     } else {
-      await query("UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,urgency=$5,headline=$6,summary=$7,why_it_matters=$8,certainty=$9,corroborating_sources=$10,claims=$11,uncertainties=$12,verification_status=$13,verification_summary=$14,status=$15 WHERE id=$1",
+      await query(
+        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,urgency=$5,headline=$6,summary=$7,why_it_matters=$8,certainty=$9,corroborating_sources=$10,claims=$11,uncertainties=$12,verification_status=$13,verification_summary=$14,status=$15,event_key=$16,event_title=$17,event_type=$18,event_place=$19,event_date=$20::date,event_action=$21,event_outcome=$22,event_entities=$23::jsonb,event_confidence=$24,classification_confidence=$25,editorial_confidence=$26 WHERE id=$1",
         [post.id,importance,fields.topic,regions,status==="urgent_pending"?"urgent":"normal",fields.headline,fields.summary,fields.why,certainty,fields.count,fields.claims,fields.uncertainties,verificationStatus,
-          fields.count>1?"Совпадения найдены в нескольких отслеживаемых каналах; независимость первоисточников автоматически не гарантируется.":"Один отслеживаемый источник; независимая внешняя проверка не выполнена.",status]);
+          lowConfidence?"Уверенность модели ниже порога автоматической публикации; материал сохранён для дополнительной проверки.":
+          fields.count>1?"Совпадения найдены в нескольких отслеживаемых каналах; независимость первоисточников автоматически не гарантируется.":"Один отслеживаемый источник; независимая внешняя проверка не выполнена.",status,...sharedValues]
+      );
     }
+    await recordPipelineMetric("event_analysis",{postId:post.id,provider,model,score:eventConfidence,details:{topic:fields.topic,classificationConfidence,editorialConfidence,eventKey:Boolean(eventKey),status}});
     analyzed++;
   }
-  const usedNow=Number((await getQuota(provider)).used);
+  const usedNow=Number((await getQuota(quotaProvider)).used);
   if(provider==="kyrune") await setRuntime("kyrune_last_good_model",model);
-  log("ai_batch_processed",{analyzed,quota:usedNow,provider,model});
-  return {analyzed,quota:usedNow,provider,model};
+  log("ai_batch_processed",{analyzed,quota:usedNow,quotaProvider,provider,model,elapsedMs:Date.now()-startedAt});
+  await recordPipelineMetric("ai_batch",{provider,model,elapsedMs:Date.now()-startedAt,score:analyzed?confidenceTotal/analyzed:null,details:{analyzed,batchSize:safePosts.length,quota:usedNow,quotaProvider}});
+  return {analyzed,quota:usedNow,provider,model,quotaProvider};
 }
 async function sendTelegram(botToken,chatId,text,replyToMessageId=null) {
   if(!botToken)throw new Error("Telegram bot token missing");
@@ -1299,25 +1451,17 @@ function formatNews(post,urgent=false) {
   return formatEditorialArticle(post,urgent);
 }
 function formatSingleMediaArticleCaption(post,urgent=false) {
-  const candidate={...post,
-    headline:compactEditorialText(post.headline||"Новость",180),
-    summary:compactEditorialText(post.summary||post.text||"",520),
-    why_it_matters:compactEditorialText(post.why_it_matters||"",90),
-    regions:compactEditorialText(post.regions||"",45)
-  };
-  let caption=formatNews(candidate,urgent);
-  while(caption.length>1024&&candidate.summary.length>180) {
-    candidate.summary=compactEditorialText(candidate.summary,Math.max(180,candidate.summary.length-40));
-    caption=formatNews(candidate,urgent);
-  }
-  while(caption.length>1024&&candidate.why_it_matters) {
-    const nextLength=candidate.why_it_matters.length-30;
-    candidate.why_it_matters=nextLength>0?compactEditorialText(candidate.why_it_matters,nextLength):"";
-    caption=formatNews(candidate,urgent);
-  }
-  if(caption.length>1024)throw new Error("Cannot fit complete editorial caption into Telegram media limit");
+  const headline=String(post.headline||"Новость").replace(/\s+/g," ").trim();
+  const summary=String(post.summary||post.text||"").replace(/\s+/g," ").trim();
+  const why=String(post.why_it_matters||"").replace(/\s+/g," ").trim();
+  const regions=String(post.regions||"").replace(/\s+/g," ").trim();
+  if(headline.length>180||summary.length>320)throw new Error("Editorial media caption is too long; use one complete text-only post");
+  const candidate={...post,headline,summary,why_it_matters:why.length<=95?why:"",regions:regions.length<=55?regions:""};
+  const caption=formatNews(candidate,urgent);
+  if(caption.length>1024)throw new Error("Complete editorial caption exceeds Telegram's media limit; use one complete text-only post");
   return caption;
 }
+
 function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const headline=htmlEscape(compactEditorialText(post.headline||"Новость",400));
@@ -1455,13 +1599,8 @@ async function sendTelegramVideoGroup(botToken,chatId,videoUrls,caption,articleU
     else {
       try {sent=await sendTelegramVideoMediaGroup(botToken,chatId,batch,batchCaption);albumGroups++;}
       catch(albumError) {
-        if(/network error|after 3 attempts/i.test(String(albumError.message||albumError)))throw albumError;
-        log("telegram_video_album_fallback_to_single",{count:batch.length,error:String(albumError.message||albumError).slice(0,160)});
-        sent=[];
-        for(let index=0;index<batch.length;index++) {
-          try {sent.push(await sendTelegramVideoBytes(botToken,chatId,batch[index].bytes,index===0?batchCaption:""));}
-          catch(singleError){skipped++;log("telegram_video_single_fallback_failed",{index:batch[index].index,error:String(singleError.message||singleError).slice(0,150)});}
-        }
+        log("telegram_video_album_rejected",{count:batch.length,error:String(albumError.message||albumError).slice(0,180),action:"use_single_article_fallback"});
+        throw albumError;
       }
     }
     messages.push(...sent);
@@ -1756,7 +1895,10 @@ function transliterateImageText(value) {
 function buildExpandedImageQueries(post,limit=6) {
   const headline=String(post.headline||"");
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
-  const sourceText=headline+" "+topicText+" "+String(post.summary||post.text||"");
+  const entities=normalizeEventEntities(post.event_entities);
+  const entityText=[...entities.people,...entities.organizations,...entities.locations,...entities.objects].join(" ");
+  const eventText=[post.event_title,post.event_action,post.event_place,entityText].filter(Boolean).join(" ");
+  const sourceText=headline+" "+eventText+" "+topicText+" "+String(post.summary||post.text||"");
   const semantic=commonsSemanticTokens(sourceText);
   const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","missile","rocket","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration"]);
   const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","japan","tokyo","italy","rome","milan","spain","madrid","barcelona","kingdom","london","india","delhi","egypt","cairo","saudi","arabia","riyadh","emirates","dubai","canada","toronto","ottawa","brazil","australia","sydney"]);
@@ -1776,6 +1918,9 @@ function buildExpandedImageQueries(post,limit=6) {
     add([person.query,"portrait"]);
     add([person.query]);
   }
+  if(post.event_title)add([post.event_title,post.event_place||places[0]]);
+  if(post.event_action&&post.event_place)add([post.event_action,post.event_place]);
+  if(entityText&&events.length)add([entityText.split(" ").slice(0,3).join(" "),events[0],post.event_place||places[0]]);
   if(events.length&&places.length) add([events[0],places[0]]);
   if(events.length>1&&places.length) add([events[1],places[0]]);
   if(events.length&&concepts.length) add([events[0],concepts[0],places[0]]);
@@ -1790,94 +1935,79 @@ function buildExpandedImageQueries(post,limit=6) {
   return queries.slice(0,limit);
 }
 function imageCandidateScore(post,page,metadata) {
-  const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",10),...commonsSemanticTokens(post.headline||"")])].slice(0,18);
+  const headlineTokens=[...new Set([...imageSearchTokens(post.headline||"",12),...commonsSemanticTokens(post.headline||"")])].slice(0,20);
+  const eventEntities=normalizeEventEntities(post.event_entities);
+  const eventText=[post.event_title,post.event_action,post.event_place,...eventEntities.people,...eventEntities.organizations,...eventEntities.locations,...eventEntities.objects].filter(Boolean).join(" ");
+  const eventTokens=[...new Set([...imageSearchTokens(eventText,18),...commonsSemanticTokens(eventText)])].slice(0,22);
   const topicText=String(post.topic||"")+" "+String(post.regions||"");
-  const topicTokens=[...new Set([...imageSearchTokens(topicText,10),...commonsSemanticTokens(topicText)])].slice(0,16);
+  const topicTokens=[...new Set([...imageSearchTokens(topicText,8),...commonsSemanticTokens(topicText)])].slice(0,12);
   const contextText=String(post.summary||post.text||"");
-  const contextTokens=[...new Set([...imageSearchTokens(contextText,14),...commonsSemanticTokens(contextText)])].slice(0,18);
-  const core=[...new Set([...headlineTokens,...topicTokens,...contextTokens])].slice(0,28);
-  if(core.length<2) return null;
+  const contextTokens=[...new Set([...imageSearchTokens(contextText,10),...commonsSemanticTokens(contextText)])].slice(0,14);
+  const core=[...new Set([...headlineTokens,...eventTokens,...contextTokens,...topicTokens])].slice(0,36);
+  if(core.length<2)return null;
   const description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const title=String(page.title||"").replace(/^File:/i,"");
   const metaText=title+" "+description+" "+categories;
-  const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
+  const candidateTokens=new Set([...imageSearchTokens(metaText,160),...commonsSemanticTokens(metaText)]);
   const matched=core.filter(token=>candidateTokens.has(token));
   const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
+  const eventMatched=eventTokens.filter(token=>candidateTokens.has(token));
   const person=primaryNamedImageSubject(post);
-  if(person&&!imageMetadataNamesPerson(metaText,person)) return null;
-  const headlineContext=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.topic||"");
-  const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(headlineContext);
-  const eventSpecific=[
-    [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/i,["missile","rocket","drone","uav","air defense"]],
-    [/пожар|возгоран|горел|лесн.*пожар/i,["fire","wildfire","firefighter","smoke"]],
-    [/наводнен|затоплен|паводок/i,["flood","flooding"]],
-    [/землетряс|сейсмич/i,["earthquake","seismic","quake"]],
-    [/дтп|дорожн|авари|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)|(?:столкнов).{0,40}(?:автомобил|машин|грузовик|автобус|поезд|мотоцикл)/i,["accident","crash","collision","traffic"]],
-    [/протест|митинг|демонстрац|забастов|столкнов.{0,40}(?:сторонник|силовик|участник)|сторонник.{0,40}силовик|силовик.{0,40}сторонник|схватк|стычк/i,["protest","demonstration","rally","riot","police","crowd","clash"]],
-    [/взрыв|взорвал/i,["explosion","explosive","blast"]],
-    [/кибератак|хакер|взлом|уязвимост/i,["cyberattack","hacking","cybersecurity"]],
-    [/танкер|корабл|судно|судов|паром/i,["ship","tanker","vessel","ferry","boat"]]
-  ];
-  const directEvidence=(title+" "+description).toLowerCase();
-  const policeVisual=/\b(?:police|polizei|checkpoint|barricade|security checkpoint|military police)\b|блокпост|полиц|оцеплен/i.test(directEvidence);
-  const policeStory=/полици|полицейск|силовик|жандарм|блокпост|оцеплен|police|polizei|checkpoint/i.test(headlineContext);
-  if(policeVisual&&!policeStory)return null;
-  const metroCarryStory=/метро|метрополитен|subway|underground/i.test(headlineContext)&&/провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(headlineContext);
-  if(metroCarryStory&&(policeVisual||!/\b(?:metro|subway|underground|railway|train|tram)\b|метро|метрополитен/i.test(directEvidence)))return null;
-  for(const [pattern,tokens] of eventSpecific) {
-    if(pattern.test(headlineContext)&&!tokens.some(token=>directEvidence.includes(token))) return null;
-  }
-  if(matched.length<2) return null;
-  if(headlineTokens.length>=2&&headlineMatched.length<1) return null;
-  if(sensitive&&headlineMatched.length<1) return null;
-  const coverage=matched.length/Math.min(core.length,8);
-  if(coverage<0.22) return null;
-  const personBonus=person?12:0;
+  if(person&&!imageMetadataNamesPerson(metaText,person))return null;
+  if(matched.length<2)return null;
+  if(headlineTokens.length>=2&&headlineMatched.length===0&&eventMatched.length===0)return null;
+  const denominator=Math.max(2,Math.min(core.length,10));
+  const coverage=matched.length/denominator;
+  if(coverage<0.2)return null;
   const headlineCoverage=headlineMatched.length/Math.max(1,headlineTokens.length);
-  const score=matched.length*3+headlineMatched.length*5+Math.round(coverage*14)+Math.round(headlineCoverage*8)+personBonus;
-  return {score,title,description};
+  const eventCoverage=eventMatched.length/Math.max(1,eventTokens.length);
+  const personBonus=person?12:0;
+  const score=matched.length*2.7+headlineMatched.length*5+eventMatched.length*4+
+    Math.round(coverage*16)+Math.round(headlineCoverage*8)+Math.round(eventCoverage*8)+personBonus;
+  return {score,title,description,headlineMatched:eventMatched.length+headlineMatched.length,matchedTerms:matched.slice(0,12)};
 }
 function topicImageFallbackSpec(post) {
   const topic=normalizeNewsTopic(post.topic,post.headline||"",post.summary||"");
-  const story=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.text||"");
-  if(topic==="Транспорт"&&/метро|метрополитен|subway|underground/i.test(story)&&/провоз|пронос|перевоз|багаж|елк\w*|ёлк\w*|елок|ёлок|елочн\w*|ёлочн\w*|новогодн|christmas tree|fir tree/i.test(story)) {
-    return {queries:["metro Christmas tree","subway Christmas tree","Christmas tree on metro train"],terms:["metro","subway","train","railway","christmas tree","fir tree","spruce"]};
-  }
-  if(topic==="Политика"&&/протест|митинг|демонстрац|столкнов|схватк|стычк|силовик|сторонник/i.test(story)) {
-    return {queries:["protest demonstration","police crowd"],terms:["protest","demonstration","riot","crowd","police","security forces","clash"]};
-  }
   const specs={
-    "Политика":{queries:["parliament","government building"],terms:["parliament","government building","national assembly","senate building","legislative building"]},
-    "Экономика и бизнес":{queries:["stock exchange","financial district"],terms:["financial district","stock exchange","business district","commercial building","office building","business office"]},
-    "Спорт":{queries:["football stadium","sports arena"],terms:["sports stadium","football stadium","sports arena","athletics stadium","basketball arena"]},
-    "Культура":{queries:["concert hall","museum"],terms:["concert hall","theatre","theater","museum","performing arts","art gallery"]},
-    "Наука и технологии":{queries:["laboratory","data center"],terms:["laboratory","research laboratory","data center","computer server","technology","science lab"]},
-    "Транспорт":{queries:["train station","metro station"],terms:["public transport","railway station","metro train","train station","subway","metro station"]},
-    "Погода":{queries:["winter snow","storm"],terms:["winter snow","storm","weather","flood","rainfall","snowfall"]},
-    "Образование":{queries:["university campus","school"],terms:["university campus","school classroom","lecture hall","education building","university building"]},
-    "Здоровье":{queries:["hospital","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center","hospital building"]},
-    "Право и суды":{queries:["courthouse","courtroom"],terms:["courthouse","court house","courtroom","justice","law court","court building"]},
-    "Происшествия":{queries:["police station","fire station"],terms:["emergency services","fire station","rescue service","police station","ambulance station"]},
+    "Политика":{queries:["parliament building","government meeting"],terms:["parliament","government building","national assembly","senate","government meeting","cabinet"]},
+    "Экономика и бизнес":{queries:["stock exchange trading floor","business district"],terms:["stock exchange","financial district","business district","trading floor","commercial building","company headquarters"]},
+    "Спорт":{queries:["sports stadium","sports arena"],terms:["sports stadium","football stadium","sports arena","athletics stadium","basketball arena","sports venue"]},
+    "Культура":{queries:["concert hall","museum exhibition"],terms:["concert hall","theatre","theater","museum","performing arts","art gallery","exhibition"]},
+    "Наука и технологии":{queries:["research laboratory","technology data center"],terms:["laboratory","research laboratory","data center","computer server","technology","science lab"]},
+    "Транспорт":{queries:["public transport","railway station"],terms:["public transport","railway station","metro train","train station","subway","bus station","airport terminal"]},
+    "Погода":{queries:["weather storm","winter snowfall"],terms:["storm","weather","flood","rainfall","snowfall","hurricane","weather station"]},
+    "Образование":{queries:["university campus","school classroom"],terms:["university campus","school classroom","lecture hall","education building","university building"]},
+    "Здоровье":{queries:["hospital exterior","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center","hospital building"]},
+    "Право и суды":{queries:["courthouse","courtroom"],terms:["courthouse","courtroom","law court","court building","justice building"]},
+    "Происшествия":{queries:["emergency services rescue","fire rescue"],terms:["emergency services","rescue service","firefighter","ambulance","emergency response","rescue vehicle"]},
     "Общество":{queries:["city street","public square"],terms:["public square","city street","urban community","pedestrian street","urban street"]}
   };
-  return specs[topic]||{queries:["city street","public square"],terms:["public square","public building","city street","urban street","public space"]};
+  return specs[topic]||{queries:[],terms:[]};
 }
+
 function imageFallbackCandidateScore(post,page,metadata) {
   const spec=topicImageFallbackSpec(post);
+  if(!spec.terms.length)return null;
   const title=String(page.title||"").replace(/^File:/i,"");
   const description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const metaText=(title+" "+description+" "+categories).toLowerCase().replace(/[_-]+/g," ");
   if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner|coat of arms|symbol)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(metaText))return null;
-  const story=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.text||"");
-  if(/\b(?:police|polizei|checkpoint|barricade|security checkpoint|military police)\b|блокпост|полиц|оцеплен/i.test(metaText)&&!/полици|полицейск|силовик|жандарм|блокпост|оцеплен|police|polizei|checkpoint/i.test(story))return null;
-  const matched=spec.terms.filter(term=>metaText.includes(term));
-  if(!matched.length)return null;
+  const entities=normalizeEventEntities(post.event_entities);
+  const story=[post.headline,post.event_title,post.event_action,post.event_place,post.summary,post.text,
+    ...entities.people,...entities.organizations,...entities.locations,...entities.objects].filter(Boolean).join(" ");
+  const storyTokens=new Set([...imageSearchTokens(story,30),...commonsSemanticTokens(story)]);
+  const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
+  const categoryMatches=spec.terms.filter(term=>metaText.includes(term));
+  const storyMatches=[...storyTokens].filter(token=>candidateTokens.has(token));
+  if(categoryMatches.length<2&&storyMatches.length<2)return null;
+  if(storyTokens.size>=4&&storyMatches.length<1)return null;
   const person=primaryNamedImageSubject(post);
-  if(person&&/\b(?:portrait|headshot|person|people)\b/i.test(metaText)&&!imageMetadataNamesPerson(metaText,person))return null;
-  return {score:18+matched.length*8,title,description,topicalFallback:true};
+  if(person&&!imageMetadataNamesPerson(metaText,person))return null;
+  return {score:12+categoryMatches.length*4+storyMatches.length*4,title,description,topicalFallback:true,matchedTerms:storyMatches.slice(0,12)};
 }
+
 async function findWikimediaNewsPhoto(post) {
   const fallbackSpec=topicImageFallbackSpec(post);
   const queries=[...new Set([...buildExpandedImageQueries(post,6),...fallbackSpec.queries])].slice(0,8);
@@ -1953,7 +2083,7 @@ async function findOpenverseNewsPhoto(post) {
     }
   } catch {}
   const fallbackSpec=topicImageFallbackSpec(post);
-  const queries=[...new Set([...buildExpandedImageQueries(post,3),...fallbackSpec.queries.slice(0,1)])].slice(0,4);
+  const queries=[...new Set([...buildExpandedImageQueries(post,5),...fallbackSpec.queries.slice(0,2)])].slice(0,6);
   if(!queries.length)return null;
   const byId=new Map();
   try {
@@ -2053,37 +2183,59 @@ function commonsPhotoCaption(post,photo,urgent=false) {
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
   const fullText=formatNews(post,urgent);
   if(fullText.length>4096)throw new Error("Article exceeds Telegram's 4096-character text limit; refusing to truncate it");
-  const mediaCaption=formatSingleMediaArticleCaption(post,urgent);
+  let mediaCaption;
+  try {mediaCaption=formatSingleMediaArticleCaption(post,urgent);}
+  catch(error) {
+    const message=await sendTelegram(botToken,targetChannel,fullText);
+    await safeSaveTelegramReceipt(post.id,message,"text_only_caption_limit");
+    await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
+    log("article_published_as_single_text_post",{postId:Number(post.id),reason:String(error.message||error).slice(0,160),messageId:message?.message_id||null});
+    await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"media_caption_limit"}});
+    return true;
+  }
   const videoArticleUrl=post.telegraph_url||post.url||"https://t.me";
   const sourceVideos=normalizeVideoUrlList(post.video_urls,post.video_url,videoArticleUrl);
   if(sourceVideos.length) {
     try {
       const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,mediaCaption,videoArticleUrl);
+      await safeSaveTelegramReceipt(post.id,mediaMessages,"video_album");
+      await safeSetArticleMediaMetadata(post.id,{source:post.telegraph_url?"Telegraph":"Source article",kind:"video",relevance:1});
       log("source_videos_published_as_single_article",{source:post.source,postId:Number(post.id),videoCount:mediaMessages.length,captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"video",source:post.telegraph_url?"Telegraph":"Source article",videoCount:mediaMessages.length}});
       return true;
     } catch(error){log("source_video_group_failed",{source:post.source,postId:Number(post.id),videoCount:sourceVideos.length,error:String(error.message||error).slice(0,180)});}
   }
   const preferredPhotoUrl=post.telegraph_image_url||post.media_url;
   if(preferredPhotoUrl) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
+      const sourcePhotoMessage=await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
+      await safeSaveTelegramReceipt(post.id,sourcePhotoMessage,"source_photo");
+      const mediaSource=post.telegraph_image_url?"Telegraph":"Source article";
+      await safeSetArticleMediaMetadata(post.id,{source:mediaSource,kind:"original",relevance:0.9});
       log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"original_photo",source:mediaSource}});
       return true;
     }catch(error){log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
   }
   const openversePhoto=await findOpenverseNewsPhoto(post);
   if(openversePhoto) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
+      const openverseMessage=await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
+      await safeSaveTelegramReceipt(post.id,openverseMessage,"openverse_photo");
+      await safeSetArticleMediaMetadata(post.id,{source:openversePhoto.provider,kind:"licensed_photo",relevance:openversePhoto.score});
       log("openverse_photo_published_as_single_article",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:openversePhoto.score,details:{kind:"openverse_photo",provider:openversePhoto.provider,license:openversePhoto.license}});
       return true;
     }catch(error){log("openverse_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
   const commonsPhoto=await findWikimediaNewsPhoto(post);
   if(commonsPhoto) {
     try {
-      await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
+      const commonsMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
+      await safeSaveTelegramReceipt(post.id,commonsMessage,"wikimedia_photo");
+      await safeSetArticleMediaMetadata(post.id,{source:"Wikimedia Commons",kind:"licensed_photo",relevance:commonsPhoto.score});
       log("wikimedia_photo_published_as_single_article",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,captionLength:mediaCaption.length});
+      await recordPipelineMetric("media_selected",{postId:post.id,score:commonsPhoto.score,details:{kind:"wikimedia_photo",license:commonsPhoto.license,captureDate:commonsPhoto.captureDate}});
       return true;
     }catch(error){log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
@@ -2095,8 +2247,11 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       if(generated?.bytes) {
         const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
         const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
-        await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
-        log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length});
+        const generatedMessage=await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
+        await safeSaveTelegramReceipt(post.id,generatedMessage,"ai_illustration");
+        await safeSetArticleMediaMetadata(post.id,{source:"Cloudflare AI",kind:"illustration",relevance:0.6});
+        log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length,kind:"illustration_not_documentary_photo"});
+        await recordPipelineMetric("media_selected",{postId:post.id,score:0.6,details:{kind:"ai_illustration",provider:"Cloudflare AI",documentary:false}});
         return true;
       }
     }catch(error) {
@@ -2105,13 +2260,12 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       else log("cloudflare_news_image_failed",{postId:Number(post.id),error:message});
     }
   }else log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
-  const retryAt=Date.now()+5*60*1000;
-  try {await setRuntime("image_retry_after_"+Number(post.id),String(retryAt));} catch {}
-  log("news_image_unavailable_requeued",{source:post.source,postId:Number(post.id),topic:post.topic||null,retryAt:new Date(retryAt).toISOString()});
-  const imageError=new Error("No suitable licensed image found; article held for retry instead of publishing without a photo");
-  imageError.code="NEWS_IMAGE_UNAVAILABLE";
-  imageError.retryMinutes=5;
-  throw imageError;
+  const message=await sendTelegram(botToken,targetChannel,fullText);
+  await safeSaveTelegramReceipt(post.id,message,"text_only_no_media");
+  await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
+  log("article_published_without_media",{source:post.source,postId:Number(post.id),topic:post.topic||null,messageId:message?.message_id||null,reason:"no_relevant_accessible_media"});
+  await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"no_relevant_accessible_media"}});
+  return true;
 }
 async function claimPublicationSlot() {
   const rows=await query(`
@@ -2124,14 +2278,10 @@ async function claimPublicationSlot() {
   return rows.length>0;
 }
 async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) {
+  await reconcileTelegramPublicationReceipts();
   await pruneRecentDuplicates();
   const exists=await query("SELECT id FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 1");
   if(!exists.length)return 0;
-  const retryAfter=Number(await getRuntime("image_retry_after_"+Number(exists[0].id)))||0;
-  if(retryAfter>Date.now()) {
-    log("urgent_image_retry_deferred",{postId:Number(exists[0].id),retryAt:new Date(retryAfter).toISOString()});
-    return 0;
-  }
   if(!await claimPublicationSlot()) {
     log("publication_slot_busy",{kind:"urgent"});
     return 0;
@@ -2147,7 +2297,9 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     FROM candidate c WHERE p.id=c.id AND p.status='urgent_pending'
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.video_urls,
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
-      p.corroborating_sources,p.importance,p.regions,p.topic
+      p.corroborating_sources,p.importance,p.regions,p.topic,
+      p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence
   `);
   if(!pending.length) return 0;
   const post=pending[0];
@@ -2157,6 +2309,12 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     log("urgent_article_published",{postId:Number(post.id),headline:post.headline});
     return 1;
   } catch(error) {
+    if(await hasTelegramPublicationReceipt(post.id)) {
+      await reconcileTelegramPublicationReceipts();
+      await query("UPDATE public.news_posts SET status='published',published_at=COALESCE(published_at,published_message_at,now()) WHERE id=$1 AND status='publishing'",[post.id]);
+      log("urgent_publication_recovered_from_receipt",{postId:Number(post.id)});
+      return 1;
+    }
     await query("UPDATE public.news_posts SET status='urgent_pending' WHERE id=$1 AND status='publishing'",[post.id]);
     if(error.code==="NEWS_IMAGE_UNAVAILABLE") {
       log("urgent_article_waiting_for_image",{postId:Number(post.id),retryMinutes:Number(error.retryMinutes)||5});
@@ -2166,6 +2324,61 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     throw error;
   }
 }
+function extractTelegramMessageIds(result) {
+  const values=Array.isArray(result)?result:[result];
+  return [...new Set(values.map(value=>Number(value?.message_id)).filter(value=>Number.isSafeInteger(value)&&value>0))];
+}
+async function safeSaveTelegramReceipt(postId,result,kind="unknown") {
+  const ids=extractTelegramMessageIds(result);
+  if(!ids.length)return [];
+  try {
+    await query(
+      "UPDATE public.news_posts SET telegram_message_ids=COALESCE(telegram_message_ids,'[]'::jsonb)||$2::jsonb,published_message_at=now() WHERE id=$1",
+      [postId,JSON.stringify(ids)]
+    );
+  } catch(error) {
+    log("telegram_publication_receipt_write_failed",{postId:Number(postId),kind,ids,error:String(error.message||error).slice(0,160)});
+  }
+  return ids;
+}
+async function hasTelegramPublicationReceipt(postId) {
+  try {
+    const rows=await query("SELECT COALESCE(jsonb_array_length(telegram_message_ids),0)::int AS message_count FROM public.news_posts WHERE id=$1",[postId]);
+    return Number(rows[0]?.message_count||0)>0;
+  } catch(error) {
+    log("telegram_publication_receipt_read_failed",{postId:Number(postId),error:String(error.message||error).slice(0,140)});
+    return false;
+  }
+}
+async function reconcileTelegramPublicationReceipts() {
+  const rows=await query(`
+    UPDATE public.news_posts
+    SET status='published',published_at=COALESCE(published_at,published_message_at,now())
+    WHERE status='publishing' AND COALESCE(jsonb_array_length(telegram_message_ids),0)>0
+    RETURNING id,telegram_message_ids
+  `);
+  if(rows.length)log("telegram_publication_receipts_reconciled",{count:rows.length,postIds:rows.map(row=>Number(row.id))});
+  return rows.length;
+}
+async function safeSetArticleMediaMetadata(postId,{source=null,kind="text_only",relevance=null}={}) {
+  try {
+    await query("UPDATE public.news_posts SET image_source=$2,image_kind=$3,image_relevance=$4 WHERE id=$1",
+      [postId,source,kind,relevance==null?null:Number(relevance)]);
+  } catch(error) {
+    log("article_media_metadata_write_failed",{postId:Number(postId),kind,error:String(error.message||error).slice(0,160)});
+  }
+}
+async function recordPipelineMetric(stage,{postId=null,provider=null,model=null,elapsedMs=null,score=null,details={}}={}) {
+  try {
+    await query(
+      "INSERT INTO public.news_pipeline_metrics(post_id,stage,provider,model,elapsed_ms,score,details) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)",
+      [postId==null?null:Number(postId),String(stage||"unknown"),provider,model,elapsedMs==null?null:Math.max(0,Math.round(Number(elapsedMs)||0)),score==null?null:Number(score),JSON.stringify(details||{})]
+    );
+  } catch(error) {
+    log("pipeline_metric_write_failed",{stage,error:String(error.message||error).slice(0,140)});
+  }
+}
+
 async function getRuntime(key) {
   const rows=await query("SELECT value FROM public.news_runtime_state WHERE key=$1",[key]);
   return rows.length?rows[0].value:null;
@@ -2346,64 +2559,141 @@ async function runDailyDigest() {
   return {ok:true,published:true,pinned:true,date:dateKey,messageId:Number(message.message_id)};
 }
 
+function adaptivePublicationGapSeconds(queueCount,arrivals15,arrivals60,oldestAgeSeconds=0) {
+  const count=Math.max(0,Number(queueCount)||0);
+  if(count<=1)return 60;
+  const rate15=Math.max(0,Number(arrivals15)||0)/15;
+  const rate60=Math.max(0,Number(arrivals60)||0)/60;
+  const arrivalRate=rate15*0.65+rate60*0.35;
+  const estimatedNextMinutes=arrivalRate>0.015?1/arrivalRate:7;
+  let windowMinutes=Math.max(5,Math.min(25,estimatedNextMinutes*2.2));
+  const oldest=Math.max(0,Number(oldestAgeSeconds)||0);
+  if(oldest>2*60*60)windowMinutes=Math.min(windowMinutes,4);
+  else if(oldest>60*60)windowMinutes=Math.min(windowMinutes,7);
+  else if(oldest>30*60)windowMinutes=Math.min(windowMinutes,11);
+  return Math.max(60,Math.min(15*60,Math.round(windowMinutes*60/Math.max(1,count-1))));
+}
 async function scheduleQueuedPosts() {
   await pruneRecentDuplicates();
-  const rows=await query(`
-    WITH pending AS (
-      SELECT id,importance,posted_at,topic FROM public.news_posts WHERE status='queued'
-    ), grouped AS (
-      SELECT id,importance,posted_at,
-        CASE
-          WHEN lower(coalesce(topic,'')) ~ '(спорт|sport|football|hockey|basketball|tennis)' THEN 'sport'
-          WHEN lower(coalesce(topic,'')) ~ '(эконом|econom|business|бизнес|market|рынок|цены)' THEN 'economy'
-          WHEN lower(coalesce(topic,'')) ~ '(наук|science|технолог|technolog|astronomy|космос)' THEN 'science'
-          WHEN lower(coalesce(topic,'')) ~ '(культур|culture|music|музык|кино|театр)' THEN 'culture'
-          WHEN lower(coalesce(topic,'')) ~ '(образован|education|школ|университет)' THEN 'education'
-          WHEN lower(coalesce(topic,'')) ~ '(здоров|health|медицин)' THEN 'health'
-          WHEN lower(coalesce(topic,'')) ~ '(транспорт|transport|авиац|airport|railway)' THEN 'transport'
-          WHEN lower(coalesce(topic,'')) ~ '(погод|weather|климат|шторм)' THEN 'weather'
-          WHEN lower(coalesce(topic,'')) ~ '(происшеств|incident|пожар|fire|авари|accident|дтп|crime)' THEN 'incidents'
-          WHEN lower(coalesce(topic,'')) ~ '(право|law|court|суд|закон|прокуратур)' THEN 'law'
-          WHEN lower(coalesce(topic,'')) ~ '(общество|society|миграц|труд|социал)' THEN 'society'
-          WHEN lower(coalesce(topic,'')) ~ '(полит|politic|military|военн|оборона|security|дипломат|войн)' THEN 'politics'
-          ELSE 'other'
-        END AS topic_group
-      FROM pending
-    ), category_ranked AS (
-      SELECT id,importance,posted_at,
-        row_number() OVER (PARTITION BY topic_group ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS category_position
-      FROM grouped
-    ), ranked AS (
-      SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
-      FROM category_ranked
-    ), base AS (
-      SELECT GREATEST(
-        now()+interval '10 seconds',
-        COALESCE(MAX(scheduled_at) FILTER (WHERE status='scheduled')+interval '60 seconds',now()+interval '10 seconds')
-      ) AS first_at
-      FROM public.news_posts WHERE status='scheduled'
-    )
-    UPDATE public.news_posts p
-    SET status='scheduled',
-        scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*60)::double precision)
-    FROM ranked,base
-    WHERE p.id=ranked.id AND p.status='queued'
-    RETURNING p.id,p.scheduled_at
+  const statsRows=await query(`
+    SELECT
+      (SELECT count(*)::int FROM public.news_posts WHERE status IN ('queued','scheduled')) AS queue_count,
+      (SELECT count(*)::int FROM public.news_posts WHERE status='queued') AS queued_count,
+      (SELECT count(*)::int FROM public.news_posts WHERE status='scheduled') AS scheduled_count,
+      (SELECT count(*)::int FROM public.news_posts WHERE created_at>=now()-interval '15 minutes' AND status IN ('new','queued','scheduled','urgent_pending','published')) AS arrivals_15m,
+      (SELECT count(*)::int FROM public.news_posts WHERE created_at>=now()-interval '60 minutes' AND status IN ('new','queued','scheduled','urgent_pending','published')) AS arrivals_60m,
+      (SELECT EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int FROM public.news_posts WHERE status IN ('queued','scheduled')) AS oldest_age_seconds
   `);
-  if(rows.length) log("publication_slots_assigned",{count:rows.length,gapSeconds:60,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
+  const stats=statsRows[0]||{};
+  const queueCount=Number(stats.queue_count||0),queuedCount=Number(stats.queued_count||0),scheduledCount=Number(stats.scheduled_count||0);
+  if(!queueCount)return 0;
+  const arrivals15=Number(stats.arrivals_15m||0),arrivals60=Number(stats.arrivals_60m||0),oldestAge=Number(stats.oldest_age_seconds||0);
+  const gapSeconds=adaptivePublicationGapSeconds(queueCount,arrivals15,arrivals60,oldestAge);
+  const lastRebalanceRaw=await getRuntime("publication_schedule_rebalanced_at");
+  const lastRebalance=lastRebalanceRaw?Date.parse(lastRebalanceRaw):0;
+  const shouldRebalance=!Number.isFinite(lastRebalance)||Date.now()-lastRebalance>=5*60*1000;
+  let rows=[];
+  const categoryCase=`
+    CASE
+      WHEN lower(coalesce(topic,'')) ~ '(спорт|sport|football|hockey|basketball|tennis)' THEN 'sport'
+      WHEN lower(coalesce(topic,'')) ~ '(эконом|econom|business|бизнес|market|рынок|цены)' THEN 'economy'
+      WHEN lower(coalesce(topic,'')) ~ '(наук|science|технолог|technolog|astronomy|космос)' THEN 'science'
+      WHEN lower(coalesce(topic,'')) ~ '(культур|culture|music|музык|кино|театр)' THEN 'culture'
+      WHEN lower(coalesce(topic,'')) ~ '(образован|education|школ|университет)' THEN 'education'
+      WHEN lower(coalesce(topic,'')) ~ '(здоров|health|медицин)' THEN 'health'
+      WHEN lower(coalesce(topic,'')) ~ '(транспорт|transport|авиац|airport|railway)' THEN 'transport'
+      WHEN lower(coalesce(topic,'')) ~ '(погод|weather|климат|шторм)' THEN 'weather'
+      WHEN lower(coalesce(topic,'')) ~ '(происшеств|incident|пожар|fire|авари|accident|дтп|crime)' THEN 'incidents'
+      WHEN lower(coalesce(topic,'')) ~ '(право|law|court|суд|закон|прокуратур)' THEN 'law'
+      WHEN lower(coalesce(topic,'')) ~ '(общество|society|миграц|труд|социал)' THEN 'society'
+      WHEN lower(coalesce(topic,'')) ~ '(полит|politic|military|военн|оборона|security|дипломат|войн)' THEN 'politics'
+      ELSE 'other'
+    END`;
+  if(shouldRebalance) {
+    rows=await query(`
+      WITH pending AS (
+        SELECT id,importance,posted_at,topic,status FROM public.news_posts WHERE status IN ('queued','scheduled')
+      ), grouped AS (
+        SELECT id,importance,posted_at,status,${categoryCase} AS topic_group FROM pending
+      ), category_ranked AS (
+        SELECT id,importance,posted_at,status,
+          row_number() OVER (PARTITION BY topic_group ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS category_position
+        FROM grouped
+      ), ranked AS (
+        SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
+        FROM category_ranked
+      ), base AS (
+        SELECT GREATEST(
+          now()+interval '10 seconds',
+          COALESCE(
+            MIN(scheduled_at) FILTER (WHERE status='scheduled' AND scheduled_at<=now()+interval '60 seconds'),
+            MIN(scheduled_at) FILTER (WHERE status='scheduled' AND scheduled_at>now()+interval '60 seconds'),
+            now()+interval '10 seconds'
+          )
+        ) AS first_at
+        FROM public.news_posts
+      )
+      UPDATE public.news_posts p
+      SET status='scheduled',
+          scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*$1::double precision))
+      FROM ranked,base
+      WHERE p.id=ranked.id AND p.status IN ('queued','scheduled')
+      RETURNING p.id,p.scheduled_at
+    `,[gapSeconds]);
+    await setRuntime("publication_schedule_rebalanced_at",new Date().toISOString());
+  } else if(queuedCount>0) {
+    rows=await query(`
+      WITH pending AS (
+        SELECT id,importance,posted_at,topic FROM public.news_posts WHERE status='queued'
+      ), grouped AS (
+        SELECT id,importance,posted_at,${categoryCase} AS topic_group FROM pending
+      ), category_ranked AS (
+        SELECT id,importance,posted_at,
+          row_number() OVER (PARTITION BY topic_group ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS category_position
+        FROM grouped
+      ), ranked AS (
+        SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
+        FROM category_ranked
+      ), base AS (
+        SELECT GREATEST(now()+interval '10 seconds',
+          COALESCE(MAX(scheduled_at) FILTER (WHERE status='scheduled')+make_interval(secs=>$1::double precision),now()+interval '10 seconds')) AS first_at
+        FROM public.news_posts
+      )
+      UPDATE public.news_posts p
+      SET status='scheduled',scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*$1::double precision))
+      FROM ranked,base
+      WHERE p.id=ranked.id AND p.status='queued'
+      RETURNING p.id,p.scheduled_at
+    `,[gapSeconds]);
+  }
+  if(rows.length) {
+    log("publication_adaptive_schedule_updated",{count:rows.length,queueCount,queuedCount,scheduledCount,arrivals15,arrivals60,oldestAgeSeconds:oldestAge,gapSeconds,rebalance:shouldRebalance});
+    await recordPipelineMetric("adaptive_scheduler",{details:{count:rows.length,queueCount,queuedCount,scheduledCount,arrivals15,arrivals60,oldestAgeSeconds:oldestAge,gapSeconds,rebalance:shouldRebalance}});
+  }
   return rows.length;
 }
+
 async function runPublicationTick() {
+  const workerRunAt=new Date().toISOString();
+  await setRuntime("worker_publisher_last_run_at",workerRunAt);
+  await reconcileTelegramPublicationReceipts();
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
   const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel,credentials);
-  if(urgentPublished) return {published:0,urgentPublished,waiting:"urgent_priority"};
+  if(urgentPublished) {
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
+    return {published:0,urgentPublished,waiting:"urgent_priority"};
+  }
   const scheduledAssigned=await scheduleQueuedPosts();
   const dueRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='scheduled' AND scheduled_at<=now()");
   const dueCount=Number(dueRows[0]?.count||0);
-  if(!dueCount) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  if(!dueCount) {
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
+    return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  }
   if(!await claimPublicationSlot()) {
     log("publication_slot_busy",{kind:"regular",dueCount});
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
     return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,rateLimited:true,dueCount};
   }
   const claimed=await query(`
@@ -2417,16 +2707,28 @@ async function runPublicationTick() {
     FROM candidate c WHERE p.id=c.id AND p.status='scheduled'
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.video_urls,
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
-      p.corroborating_sources,p.importance,p.regions,p.topic
+      p.corroborating_sources,p.importance,p.regions,p.topic,
+      p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence
   `);
-  if(!claimed.length) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  if(!claimed.length) {
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
+    return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
+  }
   const post=claimed[0];
   try {
     await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
     log("scheduled_article_published",{postId:Number(post.id),source:post.source,headline:post.headline,batchPosition:1,batchSize:1,dueCount});
     return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,claimed:1};
   } catch(error) {
+    if(await hasTelegramPublicationReceipt(post.id)) {
+      await reconcileTelegramPublicationReceipts();
+      await query("UPDATE public.news_posts SET status='published',published_at=COALESCE(published_at,published_message_at,now()) WHERE id=$1 AND status='publishing'",[post.id]);
+      log("scheduled_publication_recovered_from_receipt",{postId:Number(post.id)});
+      return {published:1,urgentPublished:0,scheduledAssigned,waiting:false,dueCount,recoveredFromReceipt:true};
+    }
     const retryMinutes=error.code==="NEWS_IMAGE_UNAVAILABLE"?(Number(error.retryMinutes)||5):1;
     await query("UPDATE public.news_posts SET status='scheduled',scheduled_at=now()+make_interval(mins=>$2::double precision) WHERE id=$1 AND status='publishing'",[post.id,retryMinutes]);
     if(error.code==="NEWS_IMAGE_UNAVAILABLE") {
@@ -2457,9 +2759,9 @@ async function runTick() {
     let ai={analyzed:0,quota:0};
     if (credentials.openRouterKey) {
       const lastAi=await getRuntime("last_ai_request_at");
-      const aiWindowElapsed=!lastAi || Date.now()-new Date(lastAi).getTime()>=32*60*1000;
+      const aiWindowElapsed=!lastAi || Date.now()-new Date(lastAi).getTime()>=45*1000;
       if(aiWindowElapsed) ai=await analyzeBatch(credentials.openRouterKey,config);
-      else log("ai_pacing_wait",{nextEligibleAt:new Date(new Date(lastAi).getTime()+32*60*1000).toISOString()});
+      else log("ai_pacing_wait",{nextEligibleAt:new Date(new Date(lastAi).getTime()+45*1000).toISOString()});
     } else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
     const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel,credentials);
     const scheduledAssigned=await scheduleQueuedPosts();
@@ -2476,6 +2778,8 @@ async function releaseAiLock() {
   await query("UPDATE public.news_ai_worker_lock SET locked_until='-infinity' WHERE id=true");
 }
 async function runCollectionTick() {
+  const workerRunAt=new Date().toISOString();
+  await setRuntime("worker_collector_last_run_at",workerRunAt);
   const lockAcquired=await acquireLock();
   if(!lockAcquired) {
     log("collector_lock_skipped");
@@ -2484,10 +2788,13 @@ async function runCollectionTick() {
   try {
     const row=await getConfig(),config=row.public_config||{};
     const sources=Array.isArray(config.sources)?config.sources.map(v=>String(v).replace(/^@/,"").trim()).filter(Boolean):[];
-    if(!sources.length) return {ok:true,checked:0,reason:"no_sources"};
+    if(!sources.length) {
+      await setRuntime("worker_collector_last_success_at",new Date().toISOString());
+      return {ok:true,checked:0,reason:"no_sources"};
+    }
     const pressureRows=await query("SELECT count(*)::int AS fresh FROM public.news_posts WHERE status='new'");
     const freshBacklog=Number(pressureRows[0]?.fresh||0);
-    const sourceBudget=freshBacklog>=18?5:freshBacklog>=6?4:3;
+    const sourceBudget=Math.min(sources.length,freshBacklog>=36?3:freshBacklog>=18?4:freshBacklog>=6?6:10);
     const cursorRaw=await getRuntime("source_collection_cursor");
     let cursor=((Number(cursorRaw)||0)%sources.length+sources.length)%sources.length;
     const scanned=[],failures=[];
@@ -2517,6 +2824,8 @@ async function runCollectionTick() {
     }
     const result={ok:true,scanned,sourceBudget,inserted,checked,pages,failed:failures,nextSource:sources[cursor],elapsedMs:Date.now()-startedAt};
     log("collector_adaptive_sweep_complete",result);
+    await recordPipelineMetric("source_collection",{elapsedMs:result.elapsedMs,details:{sourceBudget,scanned:scanned.length,inserted,checked,pages,failed:failures.length}});
+    await setRuntime("worker_collector_last_success_at",new Date().toISOString());
     return result;
   } finally { await releaseLock(); }
 }
@@ -2529,7 +2838,7 @@ function adaptiveAiPassBudget(backlog,oldestAgeSeconds) {
   return 1;
 }
 function isKyruneDailyQuotaError(message) {
-  return /pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached|daily free allocation|all.{0,20}keys.{0,20}exhausted/i.test(String(message||""));
+  return /pool_quota_exhausted|pool_empty|quota_exhausted|daily_limit_reached|daily free allocation|daily request cap|free requests? (?:are )?(?:used|exhausted)|HTTP 403|all.{0,20}keys.{0,20}exhausted/i.test(String(message||""));
 }
 function isKyruneTimeoutError(message) {
   return /timed? ?out|operation was aborted|aborterror/i.test(String(message||""));
@@ -2541,10 +2850,13 @@ function isKyruneTransientError(message) {
   return /HTTP 429|rate.?limit|too many requests|fetch failed|ECONN|HTTP 5\d\d|network error/i.test(String(message||""));
 }
 async function runAiBacklogTick() {
+  const workerRunAt=new Date().toISOString();
+  await setRuntime("worker_ai_last_run_at",workerRunAt);
   const before=await query("SELECT count(*)::int AS count,EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
   const remainingBefore=Number(before[0]?.count||0);
   const oldestBefore=Number(before[0]?.oldest_age_seconds||0);
   if(!remainingBefore) {
+    await setRuntime("worker_ai_last_success_at",new Date().toISOString());
     log("ai_worker_queue_empty",{scheduledMaintenance:true});
     return {ok:true,complete:true,remaining:0};
   }
@@ -2555,10 +2867,10 @@ async function runAiBacklogTick() {
   }
   try {
     const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
-    const initialOpenQuota=await getQuota("openrouter"),initialKyruneQuota=await getQuota("kyrune");
-    const totalQuota=initialOpenQuota.used+initialKyruneQuota.used;
+    const initialOpenQuota=await getQuota("openrouter"),initialKyruneQuota=await getQuota("kyrune"),initialBaseQuota=await getQuota("kyrune_base");
+    const totalQuota=initialOpenQuota.used+initialKyruneQuota.used+initialBaseQuota.used;
     if(totalQuota>=DAILY_AI_LIMIT) {
-      log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:initialOpenQuota.used,kyrune:initialKyruneQuota.used,remaining:remainingBefore});
+      log("ai_combined_quota_reached",{used:totalQuota,limit:DAILY_AI_LIMIT,openrouter:initialOpenQuota.used,kyruneMini:initialKyruneQuota.used,kyruneBase:initialBaseQuota.used,remaining:remainingBefore});
       return {ok:true,waitingForDailyReset:true,remaining:remainingBefore,quota:totalQuota,limit:DAILY_AI_LIMIT};
     }
     const now=Date.now(),dayStart=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate());
@@ -2571,10 +2883,15 @@ async function runAiBacklogTick() {
     }
     const maxPasses=adaptiveAiPassBudget(remainingBefore,oldestBefore);
     let preferredModel=String(await getRuntime("kyrune_last_good_model")||"kyrune-mini-1.0-free");
-    const modelOrder=[preferredModel,"glm-5.3-flash","glm-5.3","kyrune-mini-1.0-free"].filter((value,index,all)=>value&&all.indexOf(value)===index);
-    const pauseRaw=await getRuntime("kyrune_pool_paused_until");
-    let pauseUntil=pauseRaw?Date.parse(pauseRaw):0;
-    let kyruneBlocked=Number.isFinite(pauseUntil)&&pauseUntil>Date.now();
+    const modelOrder=kyruneModelOrder("news_analysis_editorial",preferredModel);
+    const miniPauseRaw=await getRuntime("kyrune_pool_paused_until");
+    const basePauseRaw=await getRuntime("kyrune_base_pool_paused_until");
+    const providerPauseRaw=await getRuntime("kyrune_provider_paused_until");
+    let miniPauseUntil=miniPauseRaw?Date.parse(miniPauseRaw):0;
+    let basePauseUntil=basePauseRaw?Date.parse(basePauseRaw):0;
+    let miniBlocked=Number.isFinite(miniPauseUntil)&&miniPauseUntil>Date.now();
+    let baseBlocked=Number.isFinite(basePauseUntil)&&basePauseUntil>Date.now();
+    let providerBlocked=Boolean(providerPauseRaw&&Date.parse(providerPauseRaw)>Date.now());
     let passes=0,totalAnalyzed=0,providerUsed="none";
     const batches=[];
     let lastFailure="";
@@ -2582,55 +2899,74 @@ async function runAiBacklogTick() {
     for(let pass=0;pass<maxPasses;pass++) {
       const countRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
       const remaining=Number(countRows[0]?.count||0);
-      if(!remaining) break;
+      if(!remaining)break;
       let batchResult=null,batchProvider="";
-      const currentKyrune=await getQuota("kyrune");
-      if(!kyruneBlocked&&currentKyrune.used<KYRUNE_POOL_DAILY_LIMIT) {
-        for(const model of modelOrder) {
-          const latest=await getQuota("kyrune");
-          if(latest.used>=KYRUNE_POOL_DAILY_LIMIT) break;
-          const modelPauseRaw=await getRuntime(kyruneModelCooldownKey(model));
-          const modelPause=modelPauseRaw?Date.parse(modelPauseRaw):0;
-          if(Number.isFinite(modelPause)&&modelPause>Date.now()) {
-            log("kyrune_model_temporarily_skipped",{model,cooldownUntil:new Date(modelPause).toISOString()});
+      for(const model of modelOrder) {
+        if(providerBlocked)break;
+        const isMini=kyruneQuotaBucket(model)==="kyrune";
+        if((isMini&&miniBlocked)||(!isMini&&baseBlocked))continue;
+        const quotaType=isMini?"kyrune":"kyrune_base";
+        const modelLimit=isMini?KYRUNE_POOL_DAILY_LIMIT:KYRUNE_BASE_MODEL_DAILY_LIMIT;
+        const latest=await getQuota(quotaType);
+        if(latest.used>=modelLimit) {
+          if(isMini)miniBlocked=true;else baseBlocked=true;
+          log("kyrune_model_pool_limit_reached",{model,quotaType,used:latest.used,limit:modelLimit});
+          continue;
+        }
+        const modelPauseRaw=await getRuntime(kyruneModelCooldownKey(model));
+        const modelPause=modelPauseRaw?Date.parse(modelPauseRaw):0;
+        if(Number.isFinite(modelPause)&&modelPause>Date.now()) {
+          log("kyrune_model_temporarily_skipped",{model,cooldownUntil:new Date(modelPause).toISOString()});
+          continue;
+        }
+        try {
+          const result=await analyzeBatch(null,config,"kyrune",model);
+          if(result?.analyzed>0) {
+            batchResult=result;batchProvider="kyrune";preferredModel=model;
+            await setRuntime("kyrune_last_good_model",model);
+            await setRuntime(kyruneModelCooldownKey(model),"");
+            if(isMini)await setRuntime("kyrune_pool_paused_until","");
+            else await setRuntime("kyrune_base_pool_paused_until","");
+            break;
+          }
+          if(result?.reason==="daily_limit") {
+            if(isMini)miniBlocked=true;else baseBlocked=true;
             continue;
           }
-          try {
-            const result=await analyzeBatch(null,config,"kyrune",model);
-            if(result?.analyzed>0) {
-              batchResult=result;batchProvider="kyrune";preferredModel=model;
-              await setRuntime("kyrune_pool_paused_until","");
-              await setRuntime(kyruneModelCooldownKey(model),"");
-              break;
-            }
-            if(result?.reason==="daily_limit") break;
-            if(result?.analyzed===0) {batchResult=result;batchProvider="kyrune";break;}
-          } catch(error) {
-            lastFailure=String(error.message||error).slice(0,260);
-            if(isKyruneDailyQuotaError(lastFailure)) {
-              kyruneBlocked=true;
-              pauseUntil=new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth(),new Date().getUTCDate()+1,0,5,0)).getTime();
-              await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
-              log("kyrune_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:new Date(pauseUntil).toISOString()});
-              break;
-            }
-            if(isKyruneTimeoutError(lastFailure)) {
-              timedOutModels++;
-              const modelCooldownUntil=Date.now()+3*60*1000;
-              await setRuntime(kyruneModelCooldownKey(model),new Date(modelCooldownUntil).toISOString());
-              log("kyrune_model_timeout_cooldown",{model,error:lastFailure,cooldownUntil:new Date(modelCooldownUntil).toISOString(),tryingNextModel:true});
-              // A slow model does not mean all six pool keys are exhausted.
-              continue;
-            }
-            if(isKyruneTransientError(lastFailure)) {
-              kyruneBlocked=true;
-              pauseUntil=Date.now()+90_000;
-              await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
-              log("kyrune_pool_short_cooldown",{model,error:lastFailure,pauseUntil:new Date(pauseUntil).toISOString()});
-              break;
-            }
-            log("kyrune_model_output_rejected",{model,error:lastFailure,tryingNextModel:true});
+          if(result?.analyzed===0) {
+            batchResult=result;batchProvider="kyrune";
+            break;
           }
+        } catch(error) {
+          lastFailure=String(error.message||error).slice(0,260);
+          if(isKyruneDailyQuotaError(lastFailure)) {
+            const resetAt=nextUtcQuotaReset();
+            if(isMini) {
+              miniBlocked=true;miniPauseUntil=Date.parse(resetAt);
+              await setRuntime("kyrune_pool_paused_until",resetAt);
+              log("kyrune_mini_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:resetAt});
+            } else {
+              baseBlocked=true;basePauseUntil=Date.parse(resetAt);
+              await setRuntime("kyrune_base_pool_paused_until",resetAt);
+              log("kyrune_base_model_pool_daily_quota_reached",{model,error:lastFailure,pauseUntil:resetAt});
+            }
+            continue;
+          }
+          if(isKyruneTimeoutError(lastFailure)) {
+            timedOutModels++;
+            const modelCooldownUntil=Date.now()+3*60*1000;
+            await setRuntime(kyruneModelCooldownKey(model),new Date(modelCooldownUntil).toISOString());
+            log("kyrune_model_timeout_cooldown",{model,error:lastFailure,cooldownUntil:new Date(modelCooldownUntil).toISOString(),tryingNextModel:true});
+            continue;
+          }
+          if(isKyruneTransientError(lastFailure)) {
+            providerBlocked=true;
+            const cooldownUntil=new Date(Date.now()+90_000).toISOString();
+            await setRuntime("kyrune_provider_paused_until",cooldownUntil);
+            log("kyrune_provider_short_cooldown",{model,error:lastFailure,pauseUntil:cooldownUntil});
+            break;
+          }
+          log("kyrune_model_output_rejected",{model,error:lastFailure,tryingNextModel:true});
         }
       }
       const latestOpen=await getQuota("openrouter");
@@ -2644,37 +2980,39 @@ async function runAiBacklogTick() {
         }
       }
       if(!batchResult||Number(batchResult.analyzed||0)<=0) {
-        if(timedOutModels>=2&&!kyruneBlocked) {
-          pauseUntil=Date.now()+45_000;
-          kyruneBlocked=true;
-          await setRuntime("kyrune_pool_paused_until",new Date(pauseUntil).toISOString());
-          log("kyrune_pool_short_cooldown_after_model_timeouts",{timedOutModels,pauseUntil:new Date(pauseUntil).toISOString()});
-        }
-        log("ai_adaptive_pass_stopped",{pass:pass+1,maxPasses,remaining,lastFailure,kyruneBlocked,preferredModel,timedOutModels});
+        log("ai_adaptive_pass_stopped",{pass:pass+1,maxPasses,remaining,lastFailure,miniBlocked,baseBlocked,providerBlocked,preferredModel,timedOutModels});
         break;
       }
       passes++;
       totalAnalyzed+=Number(batchResult.analyzed||0);
       providerUsed=batchProvider;
-      batches.push({pass:passes,provider:batchProvider,model:batchResult.model||null,analyzed:Number(batchResult.analyzed||0),quota:Number(batchResult.quota||0)});
+      batches.push({pass:passes,provider:batchProvider,model:batchResult.model||null,quotaProvider:batchResult.quotaProvider||null,analyzed:Number(batchResult.analyzed||0),quota:Number(batchResult.quota||0)});
       const afterRows=await query("SELECT count(*)::int AS count FROM public.news_posts WHERE status='new'");
       const afterRemaining=Number(afterRows[0]?.count||0);
       log("ai_adaptive_pass_complete",{pass:passes,maxPasses,initialBacklog:remainingBefore,processed:Number(batchResult.analyzed||0),remaining:afterRemaining,provider:batchProvider,model:batchResult.model||null});
-      if(afterRemaining===0) break;
+      if(afterRemaining===0)break;
     }
     const urgentPublished=credentials.botToken?await publishUrgent(credentials.botToken,config.target_channel,credentials):0;
     const scheduledAssigned=await scheduleQueuedPosts();
     const after=await query("SELECT count(*)::int AS count,EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int AS oldest_age_seconds FROM public.news_posts WHERE status='new'");
     const remaining=Number(after[0]?.count||0),oldestAgeSeconds=Number(after[0]?.oldest_age_seconds||0);
-    const latestOpen=await getQuota("openrouter"),latestKyrune=await getQuota("kyrune");
+    const latestOpen=await getQuota("openrouter"),latestKyrune=await getQuota("kyrune"),latestBase=await getQuota("kyrune_base");
     const result={
       ok:true,passes,maxPasses,analyzed:totalAnalyzed,batches,provider:providerUsed,
       urgentPublished,scheduledAssigned,remaining,oldestAgeSeconds,complete:remaining===0,
-      quota:{kyruneUsed:latestKyrune.used,kyruneLimit:KYRUNE_POOL_DAILY_LIMIT,openrouterUsed:latestOpen.used,openrouterLimit:OPENROUTER_DAILY_LIMIT},
-      poolPausedUntil:kyruneBlocked&&pauseUntil?new Date(pauseUntil).toISOString():null
+      quota:{
+        kyruneMiniUsed:latestKyrune.used,kyruneMiniLimit:KYRUNE_POOL_DAILY_LIMIT,
+        kyruneBaseUsed:latestBase.used,kyruneBaseLimit:KYRUNE_BASE_MODEL_DAILY_LIMIT,
+        openrouterUsed:latestOpen.used,openrouterLimit:OPENROUTER_DAILY_LIMIT
+      },
+      miniPoolPausedUntil:miniBlocked&&miniPauseUntil?new Date(miniPauseUntil).toISOString():null,
+      basePoolPausedUntil:baseBlocked&&basePauseUntil?new Date(basePauseUntil).toISOString():null,
+      providerBlocked
     };
-    if(remaining>0) log("ai_adaptive_backlog_remains",{remaining,oldestAgeSeconds,passes,maxPasses,quota:result.quota});
+    if(remaining>0)log("ai_adaptive_backlog_remains",{remaining,oldestAgeSeconds,passes,maxPasses,quota:result.quota});
     log("ai_worker_tick_complete",result);
+    await recordPipelineMetric("ai_worker_tick",{provider:providerUsed,details:{remaining,passes,maxPasses,quota:result.quota}});
+    await setRuntime("worker_ai_last_success_at",new Date().toISOString());
     return result;
   } catch(error) {
     const message=String(error.message||error).slice(0,300);
@@ -2682,6 +3020,7 @@ async function runAiBacklogTick() {
     return {ok:false,error:message,remaining:remainingBefore};
   } finally { await releaseAiLock(); }
 }
+
 async function diagnostic() {
   const report={database:false,decrypt:false,telegram:false,openrouter:false,sources:{}};
   await query("SELECT 1 AS ok");report.database=true;
@@ -2741,7 +3080,7 @@ async function diagnostic() {
   }
   log("diagnostic_complete",report);return report;
 }
-function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Резервная модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал новостных карточек, минуты</label><input id=\"digest_interval_minutes\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div><form id=\"cloudflareSettings\"><h2 style=\"margin-top:24px\">Фотографии и ИИ-иллюстрации</h2><label>Cloudflare Account ID</label><input id=\"cfAccountId\" autocomplete=\"off\" placeholder=\"32 символа\"><label>Cloudflare Workers AI API Token</label><input id=\"cfApiToken\" type=\"password\" autocomplete=\"off\" placeholder=\"Вставь API Token\"><p class=\"hint\">Приоритет: фото исходной публикации → подходящее фото Wikimedia Commons со свободной лицензией → оригинальная ИИ-иллюстрация с явной пометкой. Все фото загружаются сервером RBN в Telegram файлом. Если подходящее реальное фото не найдено, при настроенном Cloudflare Workers AI создаётся иллюстрация; случайные стоковые изображения не используются.</p><button class=\"btn\" type=\"submit\">Сохранить доступ Cloudflare</button><div id=\"cloudflareMsg\" class=\"msg\"></div></form></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.scheduled+' запланировано · '+d.posts.publishing+' отправляется · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / '+d.aiLimit+' · Kyrune '+d.kyruneRequests+'/'+d.kyruneLimit+' (осталось '+d.kyruneRemaining+') · OpenRouter '+d.openRouterRequests+'/'+d.openRouterLimit<br>Изображения: '+d.cloudflareImagesUsed+' / '+d.cloudflareImagesLimit+' за сегодня'+(d.cloudflareConfigured?' · Cloudflare Images ✓':' · Cloudflare не настроен');el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_minutes','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_minutes:Number(el('digest_interval_minutes').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('cloudflareSettings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/cloudflare-settings',{account_id:el('cfAccountId').value.trim(),api_token:el('cfApiToken').value.trim()});el('cfApiToken').value='';el('cloudflareMsg').textContent='Доступ Cloudflare сохранён. ИИ будет использоваться только если подходящих фотографий не найдено.';await status()}catch(e){el('cloudflareMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
+function setupHtml() { return "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RBN Agency · Панель</title>\n<style>\n:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0a1018;color:#edf2f7}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 75% 0,#17314a 0,transparent 35%),#0a1018;min-height:100vh;padding:32px 16px}.wrap{max-width:860px;margin:0 auto}.brand{display:flex;align-items:center;gap:14px;margin-bottom:26px}.logo{width:46px;height:46px;border-radius:14px;background:#d7e9f9;color:#10243a;display:grid;place-items:center;font-weight:900;font-size:19px}.muted{color:#92a5b8}.panel{background:#111c29;border:1px solid #25384a;border-radius:18px;padding:24px;box-shadow:0 20px 70px #0005}h1{font-size:23px;margin:0 0 6px}h2{font-size:17px;margin:0 0 16px}label{display:block;color:#aabaca;font-size:13px;margin:15px 0 7px}input,textarea{width:100%;background:#0b1520;border:1px solid #2b4054;color:#edf2f7;border-radius:10px;padding:12px;font:inherit}textarea{min-height:95px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.btn{border:0;border-radius:10px;padding:12px 17px;background:#d7e9f9;color:#10243a;font-weight:750;cursor:pointer;margin-top:18px}.btn.alt{background:#22384b;color:#edf2f7}.status{border:1px solid #2b4054;background:#0c1722;padding:12px;border-radius:12px;margin:14px 0;line-height:1.55}.ok{color:#86e3ae}.bad{color:#ff9b9b}.hidden{display:none}.row{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}.hint{font-size:12px;color:#8298ac;line-height:1.5}.msg{font-size:13px;margin-top:12px;min-height:20px}@media(max-width:600px){.grid{grid-template-columns:1fr}.panel{padding:18px}}\n</style></head><body><main class=\"wrap\"><div class=\"brand\"><div class=\"logo\">RBN</div><div><h1>RBN Agency</h1><div class=\"muted\">Автоматическая редакция новостей</div></div></div>\n<section id=\"login\" class=\"panel\"><h2>Вход в панель</h2><form id=\"loginForm\"><label for=\"password\">Пароль администратора</label><input id=\"password\" type=\"password\" autocomplete=\"current-password\" required><button class=\"btn\" type=\"submit\">Войти</button></form><div id=\"loginMsg\" class=\"msg\"></div></section>\n<section id=\"dashboard\" class=\"panel hidden\"><div class=\"row\"><div><h2>Настройки мониторинга</h2><div class=\"muted\" id=\"statusLine\">Загрузка...</div></div><button id=\"logout\" class=\"btn alt\" type=\"button\">Выйти</button></div><div class=\"status\" id=\"health\">Проверка состояния...</div>\n<form id=\"settings\"><label>Канал публикации</label><input id=\"target_channel\" required><label>Публичные Telegram-источники, по одному на строку</label><textarea id=\"sources\"></textarea><div class=\"grid\"><div><label>Резервная модель OpenRouter</label><input id=\"model\"></div><div><label>Интервал новостных карточек, минуты</label><input id=\"digest_interval_minutes\" type=\"number\" min=\"1\" max=\"24\"></div><div><label>Порог важности (0-10)</label><input id=\"min_importance\" type=\"number\" min=\"0\" max=\"10\"></div><div><label>Порог срочности (0-10)</label><input id=\"urgent_importance\" type=\"number\" min=\"1\" max=\"10\"></div><div><label>Проверка источников, минуты</label><input id=\"poll_interval_minutes\" type=\"number\" min=\"5\" max=\"60\"></div></div><p class=\"hint\">API-ключи и токен бота хранятся отдельно в зашифрованном виде и не отображаются в браузере. Бесплатная модель не гарантирует постоянную доступность. Сопоставление выполняется по новым сообщениям отслеживаемых каналов; полноценная внешняя веб-проверка не включена.</p><button class=\"btn\" type=\"submit\">Сохранить настройки</button><button class=\"btn alt\" id=\"refresh\" type=\"button\">Обновить статус</button></form><div id=\"saveMsg\" class=\"msg\"></div><form id=\"cloudflareSettings\"><h2 style=\"margin-top:24px\">Фотографии и ИИ-иллюстрации</h2><label>Cloudflare Account ID</label><input id=\"cfAccountId\" autocomplete=\"off\" placeholder=\"32 символа\"><label>Cloudflare Workers AI API Token</label><input id=\"cfApiToken\" type=\"password\" autocomplete=\"off\" placeholder=\"Вставь API Token\"><p class=\"hint\">Приоритет: фото исходной публикации → подходящее фото Wikimedia Commons со свободной лицензией → оригинальная ИИ-иллюстрация с явной пометкой. Все фото загружаются сервером RBN в Telegram файлом. Если подходящее реальное фото не найдено, при настроенном Cloudflare Workers AI создаётся иллюстрация; случайные стоковые изображения не используются.</p><button class=\"btn\" type=\"submit\">Сохранить доступ Cloudflare</button><div id=\"cloudflareMsg\" class=\"msg\"></div></form></section>\n</main><script>\nconst el=id=>document.getElementById(id);\nasync function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}\nasync function status(){const d=await api('/api/status');el('health').innerHTML='База данных: <b class=\"'+(d.database?'ok':'bad')+'\">'+(d.database?'подключена':'ошибка')+'</b><br>Ключи: '+(d.botToken?'Telegram ✓':'Telegram не найден')+' · '+(d.openRouterKey?'OpenRouter ✓':'OpenRouter не найден')+'<br>Сборщик: '+d.posts.new+' новых · '+d.posts.scheduled+' запланировано · '+d.posts.publishing+' отправляется · '+d.posts.published+' опубликовано<br>Источников: '+d.sources.length+'<br>ИИ сегодня: '+d.aiRequests+' / '+d.aiLimit+' · Kyrune Mini '+d.kyruneRequests+'/'+d.kyruneLimit+' (осталось '+d.kyruneRemaining+') · другие Kyrune '+d.kyruneBaseRequests+'/'+d.kyruneBaseLimit+' (осталось '+d.kyruneBaseRemaining+') · OpenRouter '+d.openRouterRequests+'/'+d.openRouterLimit+'<br>Очередь: '+d.posts.new+' новых · '+d.posts.queued+' в очереди · '+d.posts.scheduled+' по расписанию · старейшая готовая новость '+Math.floor((d.pipeline.oldestQueuedAgeSeconds||0)/60)+' мин<br>Следующая публикация: '+(d.pipeline.nextScheduledAt||'не назначена')+'<br>Метрик пайплайна за час: '+d.pipeline.metricsLastHour+'<br>Рабочие процессы: сбор '+(d.pipeline.workers.collectorLastSuccess||'ещё не запускался')+' · AI '+(d.pipeline.workers.aiLastSuccess||'ещё не запускался')+' · публикация '+(d.pipeline.workers.publisherLastSuccess||'ещё не запускалась')+'<br>Изображения: '+d.cloudflareImagesUsed+' / '+d.cloudflareImagesLimit+' за сегодня'+(d.cloudflareConfigured?' · Cloudflare Images ✓':' · Cloudflare не настроен');el('statusLine').textContent='Модель: '+d.model+' · канал: '+d.channel}\nasync function load(){try{const d=await api('/api/config');el('target_channel').value=d.target_channel||'';el('sources').value=(d.sources||[]).join('\\n');el('model').value=d.model||'openrouter/free';for(const k of ['digest_interval_minutes','min_importance','urgent_importance','poll_interval_minutes'])el(k).value=d[k]??'';await status()}catch(e){el('saveMsg').textContent=e.message}}\nel('loginForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/login',{password:el('password').value});el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}catch(e){el('loginMsg').textContent=e.message;el('password').value=''}});\nel('settings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',{target_channel:el('target_channel').value.trim(),sources:el('sources').value.split(/\\n|,/).map(x=>x.trim().replace(/^@/,'')).filter(Boolean),model:el('model').value.trim(),digest_interval_minutes:Number(el('digest_interval_minutes').value),min_importance:Number(el('min_importance').value),urgent_importance:Number(el('urgent_importance').value),poll_interval_minutes:Number(el('poll_interval_minutes').value)});el('saveMsg').textContent='Настройки сохранены';await status()}catch(e){el('saveMsg').textContent=e.message}});\nel('cloudflareSettings').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/cloudflare-settings',{account_id:el('cfAccountId').value.trim(),api_token:el('cfApiToken').value.trim()});el('cfApiToken').value='';el('cloudflareMsg').textContent='Доступ Cloudflare сохранён. ИИ будет использоваться только если подходящих фотографий не найдено.';await status()}catch(e){el('cloudflareMsg').textContent=e.message}});\nel('refresh').addEventListener('click',()=>load().catch(e=>el('saveMsg').textContent=e.message));\nel('logout').addEventListener('click',async()=>{await api('/api/logout',{});location.reload()});\n(async()=>{try{const d=await api('/api/status');if(d.authenticated){el('login').classList.add('hidden');el('dashboard').classList.remove('hidden');await load()}}catch{}})();\n</script></body></html>"; }
 
 async function apiStatus(request) {
   if (!sessionValid(request)) return json({authenticated:false},401);
@@ -2749,16 +3088,46 @@ async function apiStatus(request) {
   const counts={new:0,queued:0,scheduled:0,publishing:0,published:0,skipped:0,urgent_pending:0};
   for (const row of rows) counts[row.status]=Number(row.count);
   const configRow=await getConfig(),secrets=decryptSecrets(configRow.encrypted_secrets),creds=getCredentials(secrets);
-  const openRouterQuota=await getQuota("openrouter"),kyruneQuota=await getQuota("kyrune");
+  const openRouterQuota=await getQuota("openrouter");
+  const kyruneQuota=await getQuota("kyrune");
+  const kyruneBaseQuota=await getQuota("kyrune_base");
   const imageQuota=await getRuntime("cloudflare_images_daily_"+new Date().toISOString().slice(0,10));
+  const pipelineRows=await query(`
+    SELECT
+      (SELECT EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int FROM public.news_posts WHERE status='new') AS oldest_new_age_seconds,
+      (SELECT EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int FROM public.news_posts WHERE status IN ('queued','scheduled')) AS oldest_queued_age_seconds,
+      (SELECT MIN(scheduled_at) FROM public.news_posts WHERE status='scheduled') AS next_scheduled_at,
+      (SELECT count(*)::int FROM public.news_pipeline_metrics WHERE created_at>=now()-interval '1 hour') AS metrics_last_hour,
+      (SELECT MAX(created_at) FROM public.news_pipeline_metrics WHERE stage='adaptive_scheduler') AS scheduler_last_run
+  `);
+  const pipeline=pipelineRows[0]||{};
+  const workers={
+    collectorLastRun:await getRuntime("worker_collector_last_run_at"),
+    collectorLastSuccess:await getRuntime("worker_collector_last_success_at"),
+    aiLastRun:await getRuntime("worker_ai_last_run_at"),
+    aiLastSuccess:await getRuntime("worker_ai_last_success_at"),
+    publisherLastRun:await getRuntime("worker_publisher_last_run_at"),
+    publisherLastSuccess:await getRuntime("worker_publisher_last_success_at")
+  };
+  const aiRequests=openRouterQuota.used+kyruneQuota.used+kyruneBaseQuota.used;
   return json({authenticated:true,database:true,botToken:Boolean(creds.botToken),openRouterKey:Boolean(creds.openRouterKey),
     cloudflareConfigured:Boolean(creds.cloudflareApiToken&&creds.cloudflareAccountId),
     cloudflareImagesUsed:Number(imageQuota)||0,cloudflareImagesLimit:CLOUDFLARE_IMAGE_DAILY_LIMIT,
     model:configRow.public_config?.model||DEFAULT_MODEL,channel:configRow.public_config?.target_channel||"",posts:counts,
-    aiRequests:openRouterQuota.used+kyruneQuota.used,aiLimit:DAILY_AI_LIMIT,
+    aiRequests,aiLimit:DAILY_AI_LIMIT,
     openRouterRequests:openRouterQuota.used,openRouterLimit:OPENROUTER_DAILY_LIMIT,
     kyruneRequests:kyruneQuota.used,kyruneLimit:KYRUNE_POOL_DAILY_LIMIT,
     kyruneRemaining:Math.max(0,KYRUNE_POOL_DAILY_LIMIT-kyruneQuota.used),
+    kyruneBaseRequests:kyruneBaseQuota.used,kyruneBaseLimit:KYRUNE_BASE_MODEL_DAILY_LIMIT,
+    kyruneBaseRemaining:Math.max(0,KYRUNE_BASE_MODEL_DAILY_LIMIT-kyruneBaseQuota.used),
+    pipeline:{
+      oldestNewAgeSeconds:Number(pipeline.oldest_new_age_seconds||0),
+      oldestQueuedAgeSeconds:Number(pipeline.oldest_queued_age_seconds||0),
+      nextScheduledAt:pipeline.next_scheduled_at||null,
+      metricsLastHour:Number(pipeline.metrics_last_hour||0),
+      schedulerLastRun:pipeline.scheduler_last_run||null,
+      workers
+    },
     sources:Array.isArray(configRow.public_config?.sources)?configRow.public_config.sources:[]});
 }
 async function handle(request) {
@@ -2904,4 +3273,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
+export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
