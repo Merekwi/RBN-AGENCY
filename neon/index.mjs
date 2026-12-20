@@ -2387,10 +2387,11 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
       p.corroborating_sources,p.importance,p.regions,p.topic,
       p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
-      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence,p.source_type,p.claim_status,p.source_attribution,p.is_test_content
   `);
   if(!pending.length) return 0;
   const post=pending[0];
+  if(!await ensurePublicationSourceClearance(post))return 0;
   try {
     await publishNewsCard(botToken,targetChannel,post,true,cloudflareCredentials);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
@@ -2447,6 +2448,27 @@ async function reconcileTelegramPublicationReceipts() {
   `);
   if(rows.length)log("telegram_publication_receipts_reconciled",{count:rows.length,postIds:rows.map(row=>Number(row.id))});
   return rows.length;
+}
+async function ensurePublicationSourceClearance(post) {
+  const testContent=post?.is_test_content===true||
+    isAdministrativeTestContent(String(post?.source_title||"")+" "+String(post?.text||""));
+  if(testContent) {
+    await query(
+      "UPDATE public.news_posts SET status='skipped',verification_status='test_content',verification_summary='Тестовый или демонстрационный материал не публикуется.',is_test_content=true WHERE id=$1 AND status='publishing'",
+      [post.id]
+    );
+    log("publication_blocked_test_content",{postId:Number(post.id)});
+    return false;
+  }
+  if(!hasEditorialSourceAssessment(post)) {
+    await query(
+      "UPDATE public.news_posts SET status='new',scheduled_at=NULL,importance=NULL,topic=NULL,regions=NULL,urgency='normal',headline=NULL,summary=NULL,why_it_matters=NULL,certainty=NULL,corroborating_sources=NULL,claims=NULL,uncertainties=NULL,verification_status=NULL,verification_summary='Материал возвращён на повторный анализ: отсутствуют надёжная классификация источника или атрибуция утверждения.',event_key=NULL,event_title=NULL,event_type=NULL,event_place=NULL,event_date=NULL,event_action=NULL,event_outcome=NULL,event_entities='{}'::jsonb,event_confidence=NULL,classification_confidence=NULL,editorial_confidence=NULL,source_type=NULL,claim_status=NULL,source_attribution=NULL,is_test_content=false,image_source=NULL,image_kind=NULL,image_relevance=NULL WHERE id=$1 AND status='publishing'",
+      [post.id]
+    );
+    log("publication_blocked_missing_source_clearance",{postId:Number(post.id),sourceType:post.source_type||null,claimStatus:post.claim_status||null});
+    return false;
+  }
+  return true;
 }
 async function safeSetArticleMediaMetadata(postId,{source=null,kind="text_only",relevance=null}={}) {
   try {
@@ -2797,13 +2819,17 @@ async function runPublicationTick() {
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
       p.corroborating_sources,p.importance,p.regions,p.topic,
       p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
-      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence,p.source_type,p.claim_status,p.source_attribution,p.is_test_content
   `);
   if(!claimed.length) {
     await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
     return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
   }
   const post=claimed[0];
+  if(!await ensurePublicationSourceClearance(post)) {
+    await setRuntime("worker_publisher_last_success_at",new Date().toISOString());
+    return {published:0,urgentPublished:0,scheduledAssigned,waiting:"source_review",dueCount};
+  }
   try {
     await publishNewsCard(credentials.botToken,config.target_channel,post,false,credentials);
     await query("UPDATE public.news_posts SET status='published',published_at=now() WHERE id=$1 AND status='publishing'",[post.id]);
