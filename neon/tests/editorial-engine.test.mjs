@@ -5,6 +5,7 @@ import {
   confidenceValue,
   normalizeEventEntities,
   normalizeEventDate,
+  hasStructuredEventData,
   buildEventFingerprint,
   adaptivePublicationGapSeconds,
   kyruneModelOrder,
@@ -54,6 +55,25 @@ test("event dates only accept real ISO calendar dates", () => {
   assert.equal(normalizeEventDate("2026-02-31"), null);
   assert.equal(normalizeEventDate("20.12.2026"), null);
   assert.equal(normalizeEventDate(null), null);
+});
+
+test("event completeness gate requires action, type, title and one grounded entity or place", () => {
+  assert.equal(hasStructuredEventData({
+    event_title:"Суд вынес решение",
+    event_type:"Судебное решение",
+    event_action:"Суд вынес решение по делу",
+    event_entities:{organizations:["Верховный суд"]}
+  }),true);
+  assert.equal(hasStructuredEventData({
+    event_title:"Суд вынес решение",
+    event_type:"Судебное решение",
+    event_action:"Суд вынес решение по делу"
+  }),false);
+  assert.equal(hasStructuredEventData({
+    event_title:"Суд вынес решение",
+    event_action:"Суд вынес решение по делу",
+    event_place:"Москва"
+  }),false);
 });
 
 test("event fingerprint is deterministic and requires enough evidence", () => {
