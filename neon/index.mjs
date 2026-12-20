@@ -1957,7 +1957,7 @@ function commonsSemanticTokens(value) {
     [/краж|грабеж|убийств|мошеннич|преступлен|уголовн|криминал/,"crime police investigation"],
     [/хакер|троян|вирус|уязвим|кибер|сбой|мессенджер|приложен|утечк.*данных/,"cybersecurity hacker data breach computer smartphone"],
     [/искусственн.*интеллект|нейросет|машинн.*обучен|ии\b|ai\b/,"artificial intelligence AI machine learning computer"],
-    [/футбол|хоккей|баскетбол|теннис|матч|спорт|гол|клуб|команд|турнир|чемпионат/,"football soccer hockey basketball tennis sport stadium tournament"],
+    [/футбол|хоккей|баскетбол|теннис|матч|(?:^|[^а-яё])спорт(?:смен|ив|а|е|у|ом|ы)?(?=$|[^а-яё])|гол|клуб|команд|турнир|чемпионат/,"football soccer hockey basketball tennis sport stadium tournament"],
     [/школ|университет|студент|ученик|образован|экзамен/,"school university students education classroom"],
     [/строитель|здан|дом|недвижим|архитектур|инфраструктур/,"building construction architecture infrastructure"],
     [/свин|свини|мяс|животновод|скотовод|pig|pork|livestock|meat|poultry|beef/,"pig farming livestock meat processing animal husbandry pork production"],
