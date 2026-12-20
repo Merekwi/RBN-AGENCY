@@ -189,7 +189,7 @@ test("image selection rejects an archive photo that only shares country or topic
   const unrelatedMetadata = {
     ImageDescription: {value:"Traffic jam on Raisa Okipnoi Street in Kyiv, Ukraine, 2007."}
   };
-  assert.deepEqual(eventImageSubjectAnchors(post).sort(), ["boeing", "nato", "sentry"]);
+  assert.deepEqual(eventImageSubjectAnchors(post).sort(), ["boeing", "sentry", "нато"]);
   assert.equal(imageCandidateScore(post, unrelatedPage, unrelatedMetadata), null);
   assert.equal(imageFallbackCandidateScore(post, unrelatedPage, unrelatedMetadata), null);
   const relevantPage = {
