@@ -916,7 +916,7 @@ function normalizeEventDate(value) {
 const RBN_SOURCE_TYPES=new Set(["official_primary","news_agency","media_report","social_media","repost_or_screenshot","unknown"]);
 const RBN_CLAIM_STATUSES=new Set(["reported_fact","attributed_claim","single_source_unverified","unclear"]);
 function hasAttributionMarker(value) {
-  return /\b(?:по данным|по информации|по словам|согласно|как заявил|как заявила|как заявили|заявил|заявила|заявили|утверждает|утверждают|сообщил|сообщила|сообщили|в заявлении|в публикации утверждается|как следует из заявления)\b/i.test(String(value||""));
+  return /(?<![\p{L}\p{N}_])(?:по данным|по информации|по словам|согласно|как заявил|как заявила|как заявили|заявил|заявила|заявили|утверждает|утверждают|сообщил|сообщила|сообщили|в заявлении|в публикации утверждается|как следует из заявления)(?![\p{L}\p{N}_])/iu.test(String(value||""));
 }
 function hasEditorialSourceAssessment(item={}) {
   const sourceType=String(item.source_type||"").trim();
@@ -930,8 +930,8 @@ function hasEditorialSourceAssessment(item={}) {
 function isAdministrativeTestContent(value) {
   const text=String(value||"").replace(/\s+/g," ").trim();
   if(!text)return false;
-  return /\b(?:тест(?:овый|овая|овое|овые|ирование)?|проверка)\b.{0,70}\b(?:закреп(?:ления|ить)?|публикац(?:ии|ию|ия)|отправк(?:и|а)|бота|канала|сообщения|работы|функции)\b/i.test(text)||
-    /\b(?:черновик|draft|test post|demo post|sample post|не публиковать|не для публикации)\b/i.test(text);
+  return /(?<![\p{L}\p{N}_])(?:тест(?:овый|овая|овое|овые|ирование)?|проверка)(?![\p{L}\p{N}_]).{0,70}(?<![\p{L}\p{N}_])(?:закреп(?:ления|ить)?|публикац(?:ии|ию|ия)|отправк(?:и|а)|бота|канала|сообщения|работы|функции)(?![\p{L}\p{N}_])/iu.test(text)||
+    /(?<![\p{L}\p{N}_])(?:черновик|draft|test post|demo post|sample post|не публиковать|не для публикации)(?![\p{L}\p{N}_])/iu.test(text);
 }
 function hasStructuredEventData(item={}) {
   const entities=normalizeEventEntities(item.event_entities||item.entities);
