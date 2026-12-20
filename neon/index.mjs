@@ -2204,7 +2204,8 @@ function imageFallbackCandidateScore(post,page,metadata) {
 }
 
 function topicImageFallbackSpec(post={}) {
-  const text=[post.headline,post.event_title,post.event_type,post.event_action,post.summary,post.text].filter(Boolean).join(" ").toLowerCase().replace(/ё/g,"е");
+  const primaryText=[post.headline,post.event_title,post.event_type,post.event_action].filter(Boolean).join(" ").toLowerCase().replace(/ё/g,"е");
+  const secondaryText=[post.summary,post.text].filter(Boolean).join(" ").toLowerCase().replace(/ё/g,"е");
   const placeText=[post.event_place,post.regions,normalizeEventEntities(post.event_entities).locations.join(" ")].filter(Boolean).join(" ");
   const placeTokens=commonsSemanticTokens(placeText).filter(token=>/^(russia|ukraine|china|israel|iran|france|germany|estonia|japan|turkey|italy|spain|united|states|canada|brazil|australia|moscow|paris|berlin|london|rome|milan|tokyo|beijing|istanbul|dubai|cuba|burkina|faso|poland|serbia|czech|republic|netherlands|belgium|sweden|norway|finland|latvia|lithuania|portugal|mexico|argentina|chile|colombia|nigeria|kenya|ethiopia|pakistan|bangladesh|vietnam|thailand|indonesia|malaysia|philippines)$/.test(token));
   const place=placeTokens.slice(0,2).join(" ")||"";
@@ -2217,10 +2218,10 @@ function topicImageFallbackSpec(post={}) {
     [/транспорт|авиац|аэропорт|самолет|самолёт|поезд|железнодорож|автобус|метро|дорожн|traffic|railway|airport|aircraft/,{terms:["transport","railway","airport","aircraft","traffic"],queries:["public transport "+place,"transport infrastructure "+place,"railway aviation transport photography"]}],
     [/пожар|возгоран|дым|fire|wildfire/,{terms:["fire","firefighters","smoke","wildfire"],queries:["firefighters emergency response "+place,"wildfire landscape "+place,"fire safety emergency services"]}],
     [/дтп|авари|столкнов|крушен|катастроф|accident|crash|derailment/,{terms:["accident","crash","emergency","rescue"],queries:["road safety emergency services "+place,"traffic accident response photography","transport rescue services"]}],
-    [/дрон|беспилот|бпла|ракет|обстрел|удар|военн|арм|military|drone|missile|war/,{terms:["military","aircraft","drone","defence","defense"],queries:["military equipment photography "+place,"aircraft radar surveillance systems","military infrastructure news photography"]}],
+    [/штраф|оштраф|приговор|арест|суд|закон|прокуратур|следств|обвин|правонаруш|court|trial|law|justice|judge/,{terms:["court","justice","law","judge"],queries:["courthouse exterior "+place,"courtroom legal system photography","justice law enforcement building"]}],
     [/выбор|голосован|избирател|ballot|election|polling station/,{terms:["election","ballot","voting","polling station"],queries:["election polling station "+place,"ballot counting election "+place,"voting station election photography "+place]}],
     [/президент|премьер|министр|правительств|парламент|government|president|minister|parliament/,{terms:["government","president","parliament","politics"],queries:["government building "+place,"government press conference "+place,"president official portrait "+place]}],
-    [/суд|приговор|арест|закон|прокуратур|court|trial|law|justice/,{terms:["court","justice","law","judge"],queries:["courthouse exterior "+place,"courtroom legal system photography","justice law enforcement building"]}],
+    [/дрон|беспилот|бпла|ракет|обстрел|удар|военн|арм|military|drone|missile|war/,{terms:["military","aircraft","drone","defence","defense"],queries:["military equipment photography "+place,"aircraft radar surveillance systems","military infrastructure news photography"]}],
     [/импорт|экспорт|торгов|грузовик|автомобил|поставк|логист|фрахт|перевозк|trade|cargo|freight|truck|import|export/,{terms:["trade","cargo","freight","truck","logistics","transport"],queries:["freight trucks logistics transport","commercial trucks road freight","international trade cargo logistics"]}],
     [/банк|рынок|компани|бизнес|эконом|акци|инфляц|business|economy|finance|bank/,{terms:["business","economy","finance","bank","market"],queries:["business district "+place,"financial market economy photography","banking business office"]}],
     [/врач|медицин|больниц|здравоохран|пациент|health|hospital|medical/,{terms:["hospital","healthcare","medical","doctor"],queries:["hospital healthcare photography "+place,"medical clinic doctors","public health services photography"]}],
@@ -2230,7 +2231,11 @@ function topicImageFallbackSpec(post={}) {
     [/музык|пев|концерт|фильм|кино|театр|выставк|music|concert|film|cinema|theatre/,{terms:["music","concert","cinema","theatre","exhibition"],queries:["concert stage photography "+place,"cinema film production photography","museum theatre cultural venue"]}],
     [/миграц|беженц|границ|визов|гражданств|migration|refugee|border/,{terms:["migration","border","immigration","refugee"],queries:["border crossing photography "+place,"migration immigration services","airport passport control photography"]}]
   ];
-  for(const [pattern,spec] of rules)if(pattern.test(text))return {terms:spec.terms,queries:[...new Set(spec.queries.map(q=>q.replace(/\s+/g," ").trim()).filter(q=>q.length>8))]};
+  for(const candidateText of [primaryText,secondaryText]) {
+    if(!candidateText)continue;
+    for(const [pattern,spec] of rules)if(pattern.test(candidateText))
+      return {terms:spec.terms,queries:[...new Set(spec.queries.map(q=>q.replace(/\s+/g," ").trim()).filter(q=>q.length>8))]};
+  }
   return {terms:[],queries:[]};
 }
 function imageQueryMatch(post,searchableText) {
