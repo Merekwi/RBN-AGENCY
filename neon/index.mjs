@@ -1161,7 +1161,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     await setQuota(retryQuota.key,retryQuota.used+1);
     const retryMessages=[
       ...messages,
-      {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь его. Верни только один валидный JSON-объект с единственным верхнеуровневым ключом items и массивом объектов. Для каждого входного id верни ровно один объект со всеми полями схемы: id, is_news, importance, urgency, topic, regions, headline, summary, why_it_matters, certainty, claims, uncertainties, corroborating_sources, duplicate_of, should_publish. Не пропускай id. Только JSON, без Markdown, пояснений и текста до или после него."}
+      {role:"user",content:"Предыдущий ответ не прошёл проверку структуры: "+String(parseError.message||parseError).slice(0,180)+". Исправь его. Верни только один валидный JSON-объект с единственным верхнеуровневым ключом items и массивом объектов. Для каждого входного id верни ровно один объект со всеми полями схемы: id, is_news, importance, urgency, topic, regions, headline, summary, why_it_matters, certainty, claims, uncertainties, corroborating_sources, duplicate_of, should_publish, event_title, event_type, event_action, event_place, event_date, event_entities (people, organizations, locations, objects), event_confidence, classification_confidence, editorial_confidence. event_title, event_type и event_action обязательны, если публикация остаётся should_publish=true. Не пропускай id. Только JSON, без Markdown, пояснений и текста до или после него."}
     ];
     const retryContent=await kyrunePoolChat(retryMessages,model);
     result=normalizeAiResult(retryContent,safePosts);
@@ -1175,7 +1175,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       const correctionMessages=[
         ...messages,
         {role:"assistant",content:JSON.stringify(result)},
-        {role:"user",content:"Исправь язык публикации. В перечисленных выше объектах items переведи на естественный русский язык все редакционные текстовые поля: headline, summary, why_it_matters, topic, regions, claims, uncertainties. Сохрани смысл и все факты. Не меняй id, is_news, importance, urgency, certainty, corroborating_sources, duplicate_of и should_publish. Не переводи имена собственные, бренды и официальные названия. Верни полный JSON-объект со всеми исходными id, только JSON без Markdown и пояснений."}
+        {role:"user",content:"Исправь язык публикации. В перечисленных выше объектах items переведи на естественный русский язык все редакционные текстовые поля: headline, summary, why_it_matters, topic, regions, claims, uncertainties. Сохрани смысл и все факты. Не меняй id, is_news, importance, urgency, certainty, corroborating_sources, duplicate_of, should_publish и event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence, editorial_confidence. Верни полный JSON-объект со всеми исходными id, только JSON без Markdown и пояснений."}
       ];
       try {
         const correctedContent=provider==="kyrune"
@@ -1183,7 +1183,20 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
           : await openRouterChat(apiKey,model,correctionMessages,9000);
         const correctedResult=normalizeAiResult(correctedContent,safePosts);
         const correctedById=new Map(correctedResult.items.map(item=>[Number(item.id),item]));
-        result={...result,items:result.items.map(item=>correctedById.get(Number(item.id))||item)};
+        result={...result,items:result.items.map(item=>{
+          const corrected=correctedById.get(Number(item.id));
+          return corrected?{...item,...corrected,
+            event_title:corrected.event_title||item.event_title,
+            event_type:corrected.event_type||item.event_type,
+            event_action:corrected.event_action||item.event_action,
+            event_place:corrected.event_place||item.event_place,
+            event_date:corrected.event_date||item.event_date,
+            event_entities:corrected.event_entities||item.event_entities,
+            event_confidence:corrected.event_confidence??item.event_confidence,
+            classification_confidence:corrected.classification_confidence??item.classification_confidence,
+            editorial_confidence:corrected.editorial_confidence??item.editorial_confidence
+          }:item;
+        })};
         log("ai_russian_language_retry_completed",{provider,requested:languageIssues.length});
       } catch(languageError) {
         log("ai_russian_language_retry_failed",{provider,error:String(languageError.message||languageError).slice(0,200)});
@@ -1200,7 +1213,15 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       String(item?.certainty||"").toLowerCase()==="medium"?0.68:0.38;
     const uncertain=safePosts.filter(post=>{
       const item=currentById.get(Number(post.id))||{};
-      return Math.min(
+      const entities=normalizeEventEntities(item.event_entities||item.entities);
+      const hasEventStructure=Boolean(
+        String(item.event_title||"").trim()&&
+        String(item.event_type||"").trim()&&
+        String(item.event_action||item.main_action||"").trim()&&
+        (entities.people.length+entities.organizations.length+entities.locations.length+entities.objects.length>0||
+          String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
+      );
+      return !hasEventStructure||Math.min(
         confidenceValue(item.event_confidence,fallbackByCertainty(item)),
         confidenceValue(item.classification_confidence,fallbackByCertainty(item)),
         confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
@@ -1228,11 +1249,21 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
           const merged=result.items.map(original=>{
             const reviewed=reviewedById.get(Number(original.id));
             if(!reviewed)return original;
-            const score=item=>(
-              confidenceValue(item.event_confidence,fallbackByCertainty(item))+
-              confidenceValue(item.classification_confidence,fallbackByCertainty(item))+
-              confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
-            )/3;
+            const score=item=>{
+              const entities=normalizeEventEntities(item.event_entities||item.entities);
+              const complete=Boolean(
+                String(item.event_title||"").trim()&&
+                String(item.event_type||"").trim()&&
+                String(item.event_action||item.main_action||"").trim()&&
+                (entities.people.length+entities.organizations.length+entities.locations.length+entities.objects.length>0||
+                  String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
+              );
+              return (
+                confidenceValue(item.event_confidence,fallbackByCertainty(item))+
+                confidenceValue(item.classification_confidence,fallbackByCertainty(item))+
+                confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
+              )/3+(complete?0.2:0);
+            };
             const improved=score(reviewed)>=score(original)+0.04;
             if(improved)secondaryReview.accepted++;
             return improved?reviewed:original;
@@ -1276,20 +1307,30 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const fallbackConfidence=certainty==="high"?0.86:certainty==="medium"?0.68:0.38;
-    const eventConfidence=confidenceValue(item.event_confidence,fallbackConfidence);
-    const classificationConfidence=confidenceValue(item.classification_confidence,eventConfidence);
+    const rawEventEntities=normalizeEventEntities(item.event_entities||item.entities);
+    const hasEventStructure=Boolean(
+      String(item.event_title||"").trim()&&
+      String(item.event_type||"").trim()&&
+      String(item.event_action||item.main_action||"").trim()&&
+      (rawEventEntities.people.length+rawEventEntities.organizations.length+rawEventEntities.locations.length+rawEventEntities.objects.length>0||
+        String(item.event_place||item.place||"").trim()||normalizeEventDate(item.event_date))
+    );
+    const eventConfidence=hasEventStructure
+      ? confidenceValue(item.event_confidence,fallbackConfidence)
+      : Math.min(confidenceValue(item.event_confidence,fallbackConfidence),0.42);
+    const classificationConfidence=confidenceValue(item.classification_confidence,fallbackConfidence);
     const editorialConfidence=confidenceValue(item.editorial_confidence,fallbackConfidence);
-    const lowConfidence=eventConfidence<0.55||classificationConfidence<0.55||editorialConfidence<0.55;
+    const lowConfidence=!hasEventStructure||eventConfidence<0.55||classificationConfidence<0.55||editorialConfidence<0.55;
     const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak||lowConfidence;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
     if(headlineFallback||summaryFallback||languageFallback)log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,languageFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
     if(editorialRejected)log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,lowConfidence,eventConfidence,classificationConfidence,editorialConfidence,summaryLength:editorialSummary.length});
     const verificationStatus=lowConfidence?"needs_review":Number(item.corroborating_sources)>1?"multi_source":"single_source";
-    const eventEntities=normalizeEventEntities(item.event_entities||item.entities);
-    const eventTitle=String(item.event_title||"").trim().slice(0,240);
-    const eventType=String(item.event_type||"").trim().slice(0,80);
-    const eventAction=String(item.event_action||item.main_action||"").trim().slice(0,300);
+    const eventEntities=rawEventEntities;
+    const eventTitle=String(item.event_title||editorialHeadline).trim().slice(0,240);
+    const eventType=String(item.event_type||fields.topic||item.topic||"").trim().slice(0,80);
+    const eventAction=String(item.event_action||item.main_action||editorialSummary).trim().slice(0,300);
     const eventPlace=String(item.event_place||item.place||"").trim().slice(0,180);
     const eventDate=normalizeEventDate(item.event_date);
     const eventOutcome=String(item.event_outcome||item.primary_outcome||"").trim().slice(0,240);
