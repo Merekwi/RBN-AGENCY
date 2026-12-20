@@ -1837,6 +1837,10 @@ function imageSearchTokens(value,limit=16) {
   }
   return result;
 }
+function rawImageNameTokens(value) {
+  const tokens=String(value||"").toLowerCase().replace(/ё/g,"е").match(/[a-zа-яё]{3,}/giu)||[];
+  return [...new Set(tokens.filter(token=>!COMMONS_STOPWORDS.has(token)))];
+}
 function eventImageSubjectAnchors(post) {
   const entities=normalizeEventEntities(post?.event_entities);
   const values=[...entities.people,...entities.organizations,...entities.objects];
@@ -1853,8 +1857,8 @@ function eventImageSubjectAnchors(post) {
   ]);
   const anchors=[];
   for(const value of values) {
-    for(const token of imageSearchTokens(value,12)) {
-      if(token.length>=4&&!generic.has(token)&&!COMMONS_STOPWORDS.has(token)&&!anchors.includes(token))anchors.push(token);
+    for(const token of rawImageNameTokens(value)) {
+      if(token.length>=4&&!generic.has(token)&&!anchors.includes(token))anchors.push(token);
     }
   }
   return anchors.slice(0,12);
@@ -2036,7 +2040,7 @@ function imageCandidateScore(post,page,metadata) {
   const title=String(page.title||"").replace(/^File:/i,"");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const subjectText=title+" "+description;
-  const subjectTokens=new Set([...imageSearchTokens(subjectText,180),...commonsSemanticTokens(subjectText)]);
+  const subjectTokens=new Set([...imageSearchTokens(subjectText,180),...commonsSemanticTokens(subjectText),...rawImageNameTokens(subjectText)]);
   const metaText=subjectText+" "+categories;
   const candidateTokens=new Set([...imageSearchTokens(metaText,180),...commonsSemanticTokens(metaText)]);
   const matched=core.filter(token=>candidateTokens.has(token));
