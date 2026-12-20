@@ -2125,7 +2125,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   try {mediaCaption=formatSingleMediaArticleCaption(post,urgent);}
   catch(error) {
     const message=await sendTelegram(botToken,targetChannel,fullText);
-    await query("UPDATE public.news_posts SET image_source=NULL,image_kind='text_only',image_relevance=NULL WHERE id=$1",[post.id]);
+    await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
     log("article_published_as_single_text_post",{postId:Number(post.id),reason:String(error.message||error).slice(0,160),messageId:message?.message_id||null});
     await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"media_caption_limit"}});
     return true;
@@ -2135,7 +2135,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(sourceVideos.length) {
     try {
       const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,mediaCaption,videoArticleUrl);
-      await query("UPDATE public.news_posts SET image_source=$2,image_kind='video',image_relevance=1 WHERE id=$1",[post.id,post.telegraph_url?"Telegraph":"Source article"]);
+      await safeSetArticleMediaMetadata(post.id,{source:post.telegraph_url?"Telegraph":"Source article",kind:"video",relevance:1});
       log("source_videos_published_as_single_article",{source:post.source,postId:Number(post.id),videoCount:mediaMessages.length,captionLength:mediaCaption.length});
       await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"video",source:post.telegraph_url?"Telegraph":"Source article",videoCount:mediaMessages.length}});
       return true;
@@ -2146,7 +2146,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
     try {
       await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
       const mediaSource=post.telegraph_image_url?"Telegraph":"Source article";
-      await query("UPDATE public.news_posts SET image_source=$2,image_kind='original',image_relevance=1 WHERE id=$1",[post.id,mediaSource]);
+      await safeSetArticleMediaMetadata(post.id,{source:mediaSource,kind:"original",relevance:0.9});
       log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),captionLength:mediaCaption.length});
       await recordPipelineMetric("media_selected",{postId:post.id,score:1,details:{kind:"original_photo",source:mediaSource}});
       return true;
@@ -2156,7 +2156,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(openversePhoto) {
     try {
       await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
-      await query("UPDATE public.news_posts SET image_relevance=$2,image_source=$3,image_kind='licensed_photo' WHERE id=$1",[post.id,openversePhoto.score,openversePhoto.provider]);
+      await safeSetArticleMediaMetadata(post.id,{source:openversePhoto.provider,kind:"licensed_photo",relevance:openversePhoto.score});
       log("openverse_photo_published_as_single_article",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,captionLength:mediaCaption.length});
       await recordPipelineMetric("media_selected",{postId:post.id,score:openversePhoto.score,details:{kind:"openverse_photo",provider:openversePhoto.provider,license:openversePhoto.license}});
       return true;
@@ -2166,7 +2166,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
   if(commonsPhoto) {
     try {
       await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
-      await query("UPDATE public.news_posts SET image_relevance=$2,image_source='Wikimedia Commons',image_kind='licensed_photo' WHERE id=$1",[post.id,commonsPhoto.score]);
+      await safeSetArticleMediaMetadata(post.id,{source:"Wikimedia Commons",kind:"licensed_photo",relevance:commonsPhoto.score});
       log("wikimedia_photo_published_as_single_article",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,captionLength:mediaCaption.length});
       await recordPipelineMetric("media_selected",{postId:post.id,score:commonsPhoto.score,details:{kind:"wikimedia_photo",license:commonsPhoto.license,captureDate:commonsPhoto.captureDate}});
       return true;
@@ -2181,7 +2181,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
         const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
         const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
         await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
-        await query("UPDATE public.news_posts SET image_relevance=0.6,image_source='Cloudflare AI',image_kind='illustration' WHERE id=$1",[post.id]);
+        await safeSetArticleMediaMetadata(post.id,{source:"Cloudflare AI",kind:"illustration",relevance:0.6});
         log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length,kind:"illustration_not_documentary_photo"});
         await recordPipelineMetric("media_selected",{postId:post.id,score:0.6,details:{kind:"ai_illustration",provider:"Cloudflare AI",documentary:false}});
         return true;
@@ -2193,7 +2193,7 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
     }
   }else log("cloudflare_news_image_unavailable",{postId:Number(post.id),reason:"credentials_not_configured"});
   const message=await sendTelegram(botToken,targetChannel,fullText);
-  await query("UPDATE public.news_posts SET image_source=NULL,image_kind='text_only',image_relevance=NULL WHERE id=$1",[post.id]);
+  await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
   log("article_published_without_media",{source:post.source,postId:Number(post.id),topic:post.topic||null,messageId:message?.message_id||null,reason:"no_relevant_accessible_media"});
   await recordPipelineMetric("publication_text_only",{postId:post.id,details:{reason:"no_relevant_accessible_media"}});
   return true;
@@ -2212,11 +2212,6 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
   await pruneRecentDuplicates();
   const exists=await query("SELECT id FROM public.news_posts WHERE status='urgent_pending' ORDER BY importance DESC,posted_at ASC LIMIT 1");
   if(!exists.length)return 0;
-  const retryAfter=Number(await getRuntime("image_retry_after_"+Number(exists[0].id)))||0;
-  if(retryAfter>Date.now()) {
-    log("urgent_image_retry_deferred",{postId:Number(exists[0].id),retryAt:new Date(retryAfter).toISOString()});
-    return 0;
-  }
   if(!await claimPublicationSlot()) {
     log("publication_slot_busy",{kind:"urgent"});
     return 0;
@@ -2232,7 +2227,9 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     FROM candidate c WHERE p.id=c.id AND p.status='urgent_pending'
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.video_urls,
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
-      p.corroborating_sources,p.importance,p.regions,p.topic
+      p.corroborating_sources,p.importance,p.regions,p.topic,
+      p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence
   `);
   if(!pending.length) return 0;
   const post=pending[0];
@@ -2249,6 +2246,14 @@ async function publishUrgent(botToken,targetChannel,cloudflareCredentials=null) 
     }
     log("urgent_article_requeued",{postId:Number(post.id),error:String(error.message||error).slice(0,200)});
     throw error;
+  }
+}
+async function safeSetArticleMediaMetadata(postId,{source=null,kind="text_only",relevance=null}={}) {
+  try {
+    await query("UPDATE public.news_posts SET image_source=$2,image_kind=$3,image_relevance=$4 WHERE id=$1",
+      [postId,source,kind,relevance==null?null:Number(relevance)]);
+  } catch(error) {
+    log("article_media_metadata_write_failed",{postId:Number(postId),kind,error:String(error.message||error).slice(0,160)});
   }
 }
 async function recordPipelineMetric(stage,{postId=null,provider=null,model=null,elapsedMs=null,score=null,details={}}={}) {
@@ -2580,7 +2585,9 @@ async function runPublicationTick() {
     FROM candidate c WHERE p.id=c.id AND p.status='scheduled'
     RETURNING p.id,p.source,p.source_title,p.text,p.posted_at,p.url,p.media_url,p.video_url,p.video_urls,
       p.telegraph_url,p.telegraph_image_url,p.headline,p.summary,p.why_it_matters,p.certainty,
-      p.corroborating_sources,p.importance,p.regions,p.topic
+      p.corroborating_sources,p.importance,p.regions,p.topic,
+      p.event_key,p.event_title,p.event_type,p.event_place,p.event_date,p.event_action,p.event_outcome,
+      p.event_entities,p.event_confidence,p.classification_confidence,p.editorial_confidence
   `);
   if(!claimed.length) return {published:0,urgentPublished:0,scheduledAssigned,waiting:true,dueCount};
   const post=claimed[0];
@@ -2620,9 +2627,9 @@ async function runTick() {
     let ai={analyzed:0,quota:0};
     if (credentials.openRouterKey) {
       const lastAi=await getRuntime("last_ai_request_at");
-      const aiWindowElapsed=!lastAi || Date.now()-new Date(lastAi).getTime()>=32*60*1000;
+      const aiWindowElapsed=!lastAi || Date.now()-new Date(lastAi).getTime()>=45*1000;
       if(aiWindowElapsed) ai=await analyzeBatch(credentials.openRouterKey,config);
-      else log("ai_pacing_wait",{nextEligibleAt:new Date(new Date(lastAi).getTime()+32*60*1000).toISOString()});
+      else log("ai_pacing_wait",{nextEligibleAt:new Date(new Date(lastAi).getTime()+45*1000).toISOString()});
     } else log("openrouter_key_missing",{secret_fields:Object.keys(secrets).map(normalizeKey)});
     const urgentPublished=await publishUrgent(credentials.botToken,config.target_channel,credentials);
     const scheduledAssigned=await scheduleQueuedPosts();
