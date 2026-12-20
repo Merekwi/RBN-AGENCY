@@ -585,7 +585,7 @@ async function collectSources(config) {
         const seedPosts=posts.filter(p=>new Date(p.posted_at).getTime()>=cutoff);
         for (const post of seedPosts) {
           const inserted=await query("INSERT INTO public.news_posts(source,source_title,message_id,text,posted_at,url,media_url,video_url,video_urls,telegraph_url,telegraph_image_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,'new') ON CONFLICT(source,message_id) DO NOTHING RETURNING id",
-            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null,JSON.stringify(normalizeVideoUrlList(post.video_urls,post.video_url,post.url||"https://t.me")),post.telegraph_url||null,post.telegraph_image_url||null]);
+            [post.source,post.source_title,post.message_id,post.text,post.posted_at,post.url,post.media_url||null,post.video_url||null,JSON.stringify(normalizeVideoUrlList(post.video_urls,post.video_url,post.telegraph_url||post.url||"https://t.me")),post.telegraph_url||null,post.telegraph_image_url||null]);
           summary.inserted+=inserted.length;
         }
         await query("INSERT INTO public.news_source_state(source,last_message_id,updated_at) VALUES($1,$2,now()) ON CONFLICT(source) DO UPDATE SET last_message_id=GREATEST(public.news_source_state.last_message_id,EXCLUDED.last_message_id),updated_at=now()",[username,newest]);
@@ -1062,8 +1062,8 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
   }));
   for(let i=0;i<posts.length;i++) {
     const before=posts[i],after=enrichedPosts[i];
-    if(String(before.text||"")!==String(after.text||"")||String(before.media_url||"")!==String(after.media_url||"")||String(before.video_url||"")!==String(after.video_url||"")||JSON.stringify(normalizeVideoUrlList(before.video_urls,before.video_url,before.url))!==JSON.stringify(normalizeVideoUrlList(after.video_urls,after.video_url,after.url))||String(before.telegraph_url||"")!==String(after.telegraph_url||"")||String(before.telegraph_image_url||"")!==String(after.telegraph_image_url||"")) {
-      await query("UPDATE public.news_posts SET text=$2,media_url=$3,video_url=$4,video_urls=$5::jsonb,telegraph_url=$6,telegraph_image_url=$7 WHERE id=$1",[before.id,String(after.text||""),after.media_url||null,after.video_url||null,JSON.stringify(normalizeVideoUrlList(after.video_urls,after.video_url,after.url)),after.telegraph_url||null,after.telegraph_image_url||null]);
+    if(String(before.text||"")!==String(after.text||"")||String(before.media_url||"")!==String(after.media_url||"")||String(before.video_url||"")!==String(after.video_url||"")||JSON.stringify(normalizeVideoUrlList(before.video_urls,before.video_url,before.telegraph_url||before.url))!==JSON.stringify(normalizeVideoUrlList(after.video_urls,after.video_url,after.telegraph_url||after.url))||String(before.telegraph_url||"")!==String(after.telegraph_url||"")||String(before.telegraph_image_url||"")!==String(after.telegraph_image_url||"")) {
+      await query("UPDATE public.news_posts SET text=$2,media_url=$3,video_url=$4,video_urls=$5::jsonb,telegraph_url=$6,telegraph_image_url=$7 WHERE id=$1",[before.id,String(after.text||""),after.media_url||null,after.video_url||null,JSON.stringify(normalizeVideoUrlList(after.video_urls,after.video_url,after.telegraph_url||after.url)),after.telegraph_url||null,after.telegraph_image_url||null]);
     }
   }
   const textLimit=provider==="kyrune"?2600:5000;
@@ -2007,10 +2007,11 @@ function commonsPhotoCaption(post,photo,urgent=false) {
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
   const fullText=formatNews(post,urgent);
   if(fullText.length>4096)throw new Error("Article exceeds Telegram's 4096-character text limit; refusing to truncate it");
-  const sourceVideos=normalizeVideoUrlList(post.video_urls,post.video_url,post.url||"https://t.me");
+  const videoArticleUrl=post.telegraph_url||post.url||"https://t.me";
+  const sourceVideos=normalizeVideoUrlList(post.video_urls,post.video_url,videoArticleUrl);
   if(sourceVideos.length) {
     try {
-      const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,formatPhotoCaption(post,urgent),post.url||"https://t.me");
+      const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,formatPhotoCaption(post,urgent),videoArticleUrl);
       await sendTelegramLong(botToken,targetChannel,fullText,mediaMessages[0]?.message_id);
       log("source_videos_published_with_article",{source:post.source,postId:Number(post.id),videoCount:mediaMessages.length,fullTextLength:fullText.length});
       return true;
