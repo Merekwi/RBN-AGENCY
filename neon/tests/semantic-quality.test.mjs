@@ -65,6 +65,23 @@ test("wrong topic labels cannot inject unrelated image concepts", () => {
   assert.match(spec.queries.join(" ").toLowerCase(), /pig farming|pork|livestock|meat processing/);
 });
 
+test("meteor shower searches do not inherit unrelated construction concepts from article body", () => {
+  const post = {
+    headline: "Пик метеорного потока Урсиды станет завершающим звездопадом 2026 года",
+    summary: "В статье упоминаются зимние праздники, городское строительство и другие события.",
+    topic: "Наука и технологии",
+    event_title: "Метеорный поток Урсиды",
+    event_type: "Астрономическое явление",
+    event_action: "Максимум активности метеорного потока",
+    event_place: "Северное полушарие",
+    regions: ["Северное полушарие"],
+    image_search_queries: ["Ursid meteor shower", "Winter meteor shower Northern Hemisphere", "Shooting stars December 2026"]
+  };
+  const queries = buildExpandedImageQueries(post, 10).join(" ").toLowerCase();
+  assert.match(queries, /meteor|shooting stars|astronomy/);
+  assert.doesNotMatch(queries, /construction|building/);
+});
+
 test("headline-level legal event outranks incidental drones mentioned in article", () => {
   const spec = topicImageFallbackSpec({
     headline: "Россиянина оштрафовали за лайк комментарию к видео с дронами",
