@@ -1298,6 +1298,25 @@ function formatEditorialArticle(post,urgent=false) {
 function formatNews(post,urgent=false) {
   return formatEditorialArticle(post,urgent);
 }
+function formatSingleMediaArticleCaption(post,urgent=false) {
+  const candidate={...post,
+    headline:compactEditorialText(post.headline||"Новость",180),
+    summary:compactEditorialText(post.summary||post.text||"",520),
+    why_it_matters:compactEditorialText(post.why_it_matters||"",90),
+    regions:compactEditorialText(post.regions||"",45)
+  };
+  let caption=formatNews(candidate,urgent);
+  while(caption.length>1024&&candidate.summary.length>180) {
+    candidate.summary=compactEditorialText(candidate.summary,Math.max(180,candidate.summary.length-40));
+    caption=formatNews(candidate,urgent);
+  }
+  while(caption.length>1024&&candidate.why_it_matters) {
+    candidate.why_it_matters=compactEditorialText(candidate.why_it_matters,Math.max(0,candidate.why_it_matters.length-30));
+    caption=formatNews(candidate,urgent);
+  }
+  if(caption.length>1024)throw new Error("Cannot fit complete editorial caption into Telegram media limit");
+  return caption;
+}
 function formatPhotoCaption(post,urgent=false) {
   const source=htmlEscape(post.source_title||post.source||"Источник");
   const headline=htmlEscape(compactEditorialText(post.headline||"Новость",400));
@@ -1423,6 +1442,7 @@ async function sendTelegramVideoMediaGroup(botToken,chatId,items,caption) {
 async function sendTelegramVideoGroup(botToken,chatId,videoUrls,caption,articleUrl="https://t.me") {
   const urls=normalizeVideoUrlList(videoUrls,null,articleUrl);
   if(!urls.length)throw new Error("No valid source videos found");
+  if(urls.length>10)throw new Error("A single Telegram article supports at most 10 videos; refusing to split the article into separate albums");
   const messages=[];
   let batch=[],batchBytes=0,firstBatch=true;
   let skipped=0,albumGroups=0;
@@ -1450,10 +1470,9 @@ async function sendTelegramVideoGroup(botToken,chatId,videoUrls,caption,articleU
     let bytes;
     try {bytes=await downloadArticleVideoBytes(urls[index],articleUrl);}
     catch(error){skipped++;log("source_video_skipped",{index,error:String(error.message||error).slice(0,160)});continue;}
-    if(batch.length&&batchBytes+bytes.byteLength>150*1024*1024)await sendBatch();
+    if(batchBytes+bytes.byteLength>150*1024*1024)throw new Error("Video album exceeds the 150 MB article media budget; refusing to split into separate posts");
     batch.push({bytes,index});
     batchBytes+=bytes.byteLength;
-    if(batch.length===10)await sendBatch();
   }
   await sendBatch();
   if(!messages.length)throw new Error("No source videos could be downloaded and published");
@@ -2033,40 +2052,37 @@ function commonsPhotoCaption(post,photo,urgent=false) {
 async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudflareCredentials=null) {
   const fullText=formatNews(post,urgent);
   if(fullText.length>4096)throw new Error("Article exceeds Telegram's 4096-character text limit; refusing to truncate it");
+  const mediaCaption=formatSingleMediaArticleCaption(post,urgent);
   const videoArticleUrl=post.telegraph_url||post.url||"https://t.me";
   const sourceVideos=normalizeVideoUrlList(post.video_urls,post.video_url,videoArticleUrl);
   if(sourceVideos.length) {
     try {
-      const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,formatPhotoCaption(post,urgent),videoArticleUrl);
-      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessages[0]?.message_id);
-      log("source_videos_published_with_article",{source:post.source,postId:Number(post.id),videoCount:mediaMessages.length,fullTextLength:fullText.length});
+      const mediaMessages=await sendTelegramVideoGroup(botToken,targetChannel,sourceVideos,mediaCaption,videoArticleUrl);
+      log("source_videos_published_as_single_article",{source:post.source,postId:Number(post.id),videoCount:mediaMessages.length,captionLength:mediaCaption.length});
       return true;
     } catch(error){log("source_video_group_failed",{source:post.source,postId:Number(post.id),videoCount:sourceVideos.length,error:String(error.message||error).slice(0,180)});}
   }
   const preferredPhotoUrl=post.telegraph_image_url||post.media_url;
   if(preferredPhotoUrl) {
     try {
-      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,formatPhotoCaption(post,urgent));
-      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
-      log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),fullTextLength:fullText.length});
+      await sendTelegramPhoto(botToken,targetChannel,preferredPhotoUrl,mediaCaption);
+      log(post.telegraph_image_url?"telegraph_article_photo_published":"source_photo_published",{source:post.source,postId:Number(post.id),captionLength:mediaCaption.length});
       return true;
     }catch(error){log("source_photo_failed",{source:post.source,postId:Number(post.id),error:String(error.message||error).slice(0,180)});}
   }
   const openversePhoto=await findOpenverseNewsPhoto(post);
   if(openversePhoto) {
     try {
-      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,openversePhotoCaption(post,openversePhoto,urgent));
-      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
-      log("openverse_photo_published",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,fullTextLength:fullText.length});
+      await sendTelegramPhoto(botToken,targetChannel,openversePhoto.url,mediaCaption);
+      log("openverse_photo_published_as_single_article",{source:post.source,postId:Number(post.id),provider:openversePhoto.provider,license:openversePhoto.license,score:openversePhoto.score,topicalFallback:openversePhoto.topicalFallback,captionLength:mediaCaption.length});
       return true;
     }catch(error){log("openverse_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
   const commonsPhoto=await findWikimediaNewsPhoto(post);
   if(commonsPhoto) {
     try {
-      const mediaMessage=await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,commonsPhotoCaption(post,commonsPhoto,urgent));
-      await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
-      log("wikimedia_photo_published",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,fullTextLength:fullText.length});
+      await sendTelegramPhoto(botToken,targetChannel,commonsPhoto.url,mediaCaption);
+      log("wikimedia_photo_published_as_single_article",{source:post.source,postId:Number(post.id),license:commonsPhoto.license,captureDate:commonsPhoto.captureDate,topicalFallback:commonsPhoto.topicalFallback,captionLength:mediaCaption.length});
       return true;
     }catch(error){log("wikimedia_photo_upload_failed",{postId:Number(post.id),error:String(error.message||error).slice(0,160)});}
   }
@@ -2078,9 +2094,8 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       if(generated?.bytes) {
         const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
         const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
-        const mediaMessage=await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedImageCaption(post,urgent),mime,filename);
-        await sendTelegramLong(botToken,targetChannel,fullText,mediaMessage?.message_id);
-        log("cloudflare_news_image_published",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,fullTextLength:fullText.length});
+        await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
+        log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length});
         return true;
       }
     }catch(error) {
