@@ -2442,53 +2442,116 @@ async function runDailyDigest() {
   return {ok:true,published:true,pinned:true,date:dateKey,messageId:Number(message.message_id)};
 }
 
+function adaptivePublicationGapSeconds(queueCount,arrivals15,arrivals60,oldestAgeSeconds=0) {
+  const count=Math.max(0,Number(queueCount)||0);
+  if(count<=1)return 60;
+  const rate15=Math.max(0,Number(arrivals15)||0)/15;
+  const rate60=Math.max(0,Number(arrivals60)||0)/60;
+  const arrivalRate=rate15*0.65+rate60*0.35;
+  const estimatedNextMinutes=arrivalRate>0.015?1/arrivalRate:7;
+  let windowMinutes=Math.max(5,Math.min(25,estimatedNextMinutes*2.2));
+  const oldest=Math.max(0,Number(oldestAgeSeconds)||0);
+  if(oldest>2*60*60)windowMinutes=Math.min(windowMinutes,4);
+  else if(oldest>60*60)windowMinutes=Math.min(windowMinutes,7);
+  else if(oldest>30*60)windowMinutes=Math.min(windowMinutes,11);
+  return Math.max(60,Math.min(15*60,Math.round(windowMinutes*60/Math.max(1,count-1))));
+}
 async function scheduleQueuedPosts() {
   await pruneRecentDuplicates();
-  const rows=await query(`
-    WITH pending AS (
-      SELECT id,importance,posted_at,topic FROM public.news_posts WHERE status='queued'
-    ), grouped AS (
-      SELECT id,importance,posted_at,
-        CASE
-          WHEN lower(coalesce(topic,'')) ~ '(спорт|sport|football|hockey|basketball|tennis)' THEN 'sport'
-          WHEN lower(coalesce(topic,'')) ~ '(эконом|econom|business|бизнес|market|рынок|цены)' THEN 'economy'
-          WHEN lower(coalesce(topic,'')) ~ '(наук|science|технолог|technolog|astronomy|космос)' THEN 'science'
-          WHEN lower(coalesce(topic,'')) ~ '(культур|culture|music|музык|кино|театр)' THEN 'culture'
-          WHEN lower(coalesce(topic,'')) ~ '(образован|education|школ|университет)' THEN 'education'
-          WHEN lower(coalesce(topic,'')) ~ '(здоров|health|медицин)' THEN 'health'
-          WHEN lower(coalesce(topic,'')) ~ '(транспорт|transport|авиац|airport|railway)' THEN 'transport'
-          WHEN lower(coalesce(topic,'')) ~ '(погод|weather|климат|шторм)' THEN 'weather'
-          WHEN lower(coalesce(topic,'')) ~ '(происшеств|incident|пожар|fire|авари|accident|дтп|crime)' THEN 'incidents'
-          WHEN lower(coalesce(topic,'')) ~ '(право|law|court|суд|закон|прокуратур)' THEN 'law'
-          WHEN lower(coalesce(topic,'')) ~ '(общество|society|миграц|труд|социал)' THEN 'society'
-          WHEN lower(coalesce(topic,'')) ~ '(полит|politic|military|военн|оборона|security|дипломат|войн)' THEN 'politics'
-          ELSE 'other'
-        END AS topic_group
-      FROM pending
-    ), category_ranked AS (
-      SELECT id,importance,posted_at,
-        row_number() OVER (PARTITION BY topic_group ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS category_position
-      FROM grouped
-    ), ranked AS (
-      SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
-      FROM category_ranked
-    ), base AS (
-      SELECT GREATEST(
-        now()+interval '10 seconds',
-        COALESCE(MAX(scheduled_at) FILTER (WHERE status='scheduled')+interval '60 seconds',now()+interval '10 seconds')
-      ) AS first_at
-      FROM public.news_posts WHERE status='scheduled'
-    )
-    UPDATE public.news_posts p
-    SET status='scheduled',
-        scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*60)::double precision)
-    FROM ranked,base
-    WHERE p.id=ranked.id AND p.status='queued'
-    RETURNING p.id,p.scheduled_at
+  const statsRows=await query(`
+    SELECT
+      (SELECT count(*)::int FROM public.news_posts WHERE status IN ('queued','scheduled')) AS queue_count,
+      (SELECT count(*)::int FROM public.news_posts WHERE status='queued') AS queued_count,
+      (SELECT count(*)::int FROM public.news_posts WHERE status='scheduled') AS scheduled_count,
+      (SELECT count(*)::int FROM public.news_posts WHERE created_at>=now()-interval '15 minutes' AND status IN ('new','queued','scheduled','urgent_pending','published')) AS arrivals_15m,
+      (SELECT count(*)::int FROM public.news_posts WHERE created_at>=now()-interval '60 minutes' AND status IN ('new','queued','scheduled','urgent_pending','published')) AS arrivals_60m,
+      (SELECT EXTRACT(EPOCH FROM (now()-MIN(posted_at)))::int FROM public.news_posts WHERE status IN ('queued','scheduled')) AS oldest_age_seconds
   `);
-  if(rows.length) log("publication_slots_assigned",{count:rows.length,gapSeconds:60,first:rows[0].scheduled_at,last:rows[rows.length-1].scheduled_at});
+  const stats=statsRows[0]||{};
+  const queueCount=Number(stats.queue_count||0),queuedCount=Number(stats.queued_count||0),scheduledCount=Number(stats.scheduled_count||0);
+  if(!queueCount)return 0;
+  const arrivals15=Number(stats.arrivals_15m||0),arrivals60=Number(stats.arrivals_60m||0),oldestAge=Number(stats.oldest_age_seconds||0);
+  const gapSeconds=adaptivePublicationGapSeconds(queueCount,arrivals15,arrivals60,oldestAge);
+  const lastRebalanceRaw=await getRuntime("publication_schedule_rebalanced_at");
+  const lastRebalance=lastRebalanceRaw?Date.parse(lastRebalanceRaw):0;
+  const shouldRebalance=!Number.isFinite(lastRebalance)||Date.now()-lastRebalance>=5*60*1000;
+  let rows=[];
+  const categoryCase=`
+    CASE
+      WHEN lower(coalesce(topic,'')) ~ '(спорт|sport|football|hockey|basketball|tennis)' THEN 'sport'
+      WHEN lower(coalesce(topic,'')) ~ '(эконом|econom|business|бизнес|market|рынок|цены)' THEN 'economy'
+      WHEN lower(coalesce(topic,'')) ~ '(наук|science|технолог|technolog|astronomy|космос)' THEN 'science'
+      WHEN lower(coalesce(topic,'')) ~ '(культур|culture|music|музык|кино|театр)' THEN 'culture'
+      WHEN lower(coalesce(topic,'')) ~ '(образован|education|школ|университет)' THEN 'education'
+      WHEN lower(coalesce(topic,'')) ~ '(здоров|health|медицин)' THEN 'health'
+      WHEN lower(coalesce(topic,'')) ~ '(транспорт|transport|авиац|airport|railway)' THEN 'transport'
+      WHEN lower(coalesce(topic,'')) ~ '(погод|weather|климат|шторм)' THEN 'weather'
+      WHEN lower(coalesce(topic,'')) ~ '(происшеств|incident|пожар|fire|авари|accident|дтп|crime)' THEN 'incidents'
+      WHEN lower(coalesce(topic,'')) ~ '(право|law|court|суд|закон|прокуратур)' THEN 'law'
+      WHEN lower(coalesce(topic,'')) ~ '(общество|society|миграц|труд|социал)' THEN 'society'
+      WHEN lower(coalesce(topic,'')) ~ '(полит|politic|military|военн|оборона|security|дипломат|войн)' THEN 'politics'
+      ELSE 'other'
+    END`;
+  if(shouldRebalance) {
+    rows=await query(`
+      WITH pending AS (
+        SELECT id,importance,posted_at,topic,status FROM public.news_posts WHERE status IN ('queued','scheduled')
+      ), grouped AS (
+        SELECT id,importance,posted_at,status,${categoryCase} AS topic_group FROM pending
+      ), category_ranked AS (
+        SELECT id,importance,posted_at,status,
+          row_number() OVER (PARTITION BY topic_group ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS category_position
+        FROM grouped
+      ), ranked AS (
+        SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
+        FROM category_ranked
+      ), base AS (
+        SELECT GREATEST(
+          now()+interval '10 seconds',
+          COALESCE(MIN(scheduled_at) FILTER (WHERE status='scheduled' AND scheduled_at>now()+interval '60 seconds'),now()+interval '10 seconds')
+        ) AS first_at
+        FROM public.news_posts
+      )
+      UPDATE public.news_posts p
+      SET status='scheduled',
+          scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*$1::double precision))
+      FROM ranked,base
+      WHERE p.id=ranked.id AND p.status IN ('queued','scheduled')
+      RETURNING p.id,p.scheduled_at
+    `,[gapSeconds]);
+    await setRuntime("publication_schedule_rebalanced_at",new Date().toISOString());
+  } else if(queuedCount>0) {
+    rows=await query(`
+      WITH pending AS (
+        SELECT id,importance,posted_at,topic FROM public.news_posts WHERE status='queued'
+      ), grouped AS (
+        SELECT id,importance,posted_at,${categoryCase} AS topic_group FROM pending
+      ), category_ranked AS (
+        SELECT id,importance,posted_at,
+          row_number() OVER (PARTITION BY topic_group ORDER BY importance DESC NULLS LAST,posted_at ASC,id ASC) AS category_position
+        FROM grouped
+      ), ranked AS (
+        SELECT id,row_number() OVER (ORDER BY category_position ASC,importance DESC NULLS LAST,posted_at ASC,id ASC) AS rn
+        FROM category_ranked
+      ), base AS (
+        SELECT GREATEST(now()+interval '10 seconds',
+          COALESCE(MAX(scheduled_at) FILTER (WHERE status='scheduled')+make_interval(secs=>$1::double precision),now()+interval '10 seconds')) AS first_at
+        FROM public.news_posts
+      )
+      UPDATE public.news_posts p
+      SET status='scheduled',scheduled_at=base.first_at+make_interval(secs=>((ranked.rn-1)*$1::double precision))
+      FROM ranked,base
+      WHERE p.id=ranked.id AND p.status='queued'
+      RETURNING p.id,p.scheduled_at
+    `,[gapSeconds]);
+  }
+  if(rows.length) {
+    log("publication_adaptive_schedule_updated",{count:rows.length,queueCount,queuedCount,scheduledCount,arrivals15,arrivals60,oldestAgeSeconds:oldestAge,gapSeconds,rebalance:shouldRebalance});
+    await recordPipelineMetric("adaptive_scheduler",{details:{count:rows.length,queueCount,queuedCount,scheduledCount,arrivals15,arrivals60,oldestAgeSeconds:oldestAge,gapSeconds,rebalance:shouldRebalance}});
+  }
   return rows.length;
 }
+
 async function runPublicationTick() {
   const row=await getConfig(),config=row.public_config||{},secrets=decryptSecrets(row.encrypted_secrets),credentials=getCredentials(secrets);
   if(!credentials.botToken) throw new Error("Saved Telegram bot token field not recognized");
@@ -2613,6 +2676,7 @@ async function runCollectionTick() {
     }
     const result={ok:true,scanned,sourceBudget,inserted,checked,pages,failed:failures,nextSource:sources[cursor],elapsedMs:Date.now()-startedAt};
     log("collector_adaptive_sweep_complete",result);
+    await recordPipelineMetric("source_collection",{elapsedMs:result.elapsedMs,details:{sourceBudget,scanned:scanned.length,inserted,checked,pages,failed:failures.length}});
     return result;
   } finally { await releaseLock(); }
 }
