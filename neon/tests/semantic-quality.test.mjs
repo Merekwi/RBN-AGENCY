@@ -11,6 +11,7 @@ import {
   imageCandidateScore,
   imageFallbackCandidateScore,
   imageHasGeographicConflict,
+  imageGeoCountrySet,
   appendPhotoCredit
 } from "../index.mjs";
 
@@ -161,6 +162,7 @@ test("presidential statements do not trigger generic polling-station image searc
     event_place: "Остров Кубы",
     regions: ["Куба"]
   });
+  assert.deepEqual([...imageGeoCountrySet("Остров Кубы")], ["cuba"], "country detection returned: " + JSON.stringify([...imageGeoCountrySet("Остров Кубы")]));
   assert.ok(spec.queries.some(query => /government building cuba/i.test(query)));
   assert.equal(spec.queries.some(query => /polling station|election voting/i.test(query)), false);
 });
