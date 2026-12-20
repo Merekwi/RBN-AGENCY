@@ -1688,20 +1688,20 @@ function imageCandidateScore(post,page,metadata) {
 function topicImageFallbackSpec(post) {
   const topic=normalizeNewsTopic(post.topic,post.headline||"",post.summary||"");
   const specs={
-    "Политика":{queries:["parliament building","government building"],terms:["parliament","government building","national assembly","senate building"]},
-    "Экономика и бизнес":{queries:["financial district","stock exchange building"],terms:["financial district","stock exchange","business district","commercial building"]},
-    "Спорт":{queries:["sports stadium","football stadium"],terms:["sports stadium","football stadium","sports arena","athletics stadium"]},
-    "Культура":{queries:["concert hall","theatre stage"],terms:["concert hall","theatre","theater","museum","performing arts"]},
-    "Наука и технологии":{queries:["research laboratory","computer data center"],terms:["laboratory","research laboratory","data center","computer server","technology"]},
-    "Транспорт":{queries:["public transport train","metro railway station"],terms:["public transport","railway station","metro train","train station","subway"]},
-    "Погода":{queries:["winter snow city","storm weather"],terms:["winter snow","storm","weather","flood","rainfall"]},
-    "Образование":{queries:["university campus","school classroom"],terms:["university campus","school classroom","lecture hall","education building"]},
-    "Здоровье":{queries:["hospital building","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center"]},
-    "Право и суды":{queries:["courthouse building","court building"],terms:["courthouse","court building","justice","law court"]},
-    "Происшествия":{queries:["emergency services","fire station"],terms:["emergency services","fire station","rescue service","police station"]},
-    "Общество":{queries:["city public square","urban street"],terms:["public square","city street","urban community","pedestrian street"]}
+    "Политика":{queries:["parliament","government building"],terms:["parliament","government building","national assembly","senate building","legislative building"]},
+    "Экономика и бизнес":{queries:["stock exchange","financial district"],terms:["financial district","stock exchange","business district","commercial building","office building","business office"]},
+    "Спорт":{queries:["football stadium","sports arena"],terms:["sports stadium","football stadium","sports arena","athletics stadium","basketball arena"]},
+    "Культура":{queries:["concert hall","museum"],terms:["concert hall","theatre","theater","museum","performing arts","art gallery"]},
+    "Наука и технологии":{queries:["laboratory","data center"],terms:["laboratory","research laboratory","data center","computer server","technology","science lab"]},
+    "Транспорт":{queries:["train station","metro station"],terms:["public transport","railway station","metro train","train station","subway","metro station"]},
+    "Погода":{queries:["winter snow","storm"],terms:["winter snow","storm","weather","flood","rainfall","snowfall"]},
+    "Образование":{queries:["university campus","school"],terms:["university campus","school classroom","lecture hall","education building","university building"]},
+    "Здоровье":{queries:["hospital","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center","hospital building"]},
+    "Право и суды":{queries:["courthouse","courtroom"],terms:["courthouse","court house","courtroom","justice","law court","court building"]},
+    "Происшествия":{queries:["police station","fire station"],terms:["emergency services","fire station","rescue service","police station","ambulance station"]},
+    "Общество":{queries:["city street","public square"],terms:["public square","city street","urban community","pedestrian street","urban street"]}
   };
-  return specs[topic]||{queries:["city public square","public buildings"],terms:["public square","public building","city street"]};
+  return specs[topic]||{queries:["city street","public square"],terms:["public square","public building","city street","urban street","public space"]};
 }
 function imageFallbackCandidateScore(post,page,metadata) {
   const spec=topicImageFallbackSpec(post);
