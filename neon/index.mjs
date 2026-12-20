@@ -1241,7 +1241,8 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const uncertain=safePosts.filter(post=>{
       const item=currentById.get(Number(post.id))||{};
       const complete=hasStructuredEventData(item);
-      return !complete||Math.min(
+      const sourceComplete=hasEditorialSourceAssessment(item);
+      return !complete||!sourceComplete||Math.min(
         confidenceValue(item.event_confidence,fallbackByCertainty(item)),
         confidenceValue(item.classification_confidence,fallbackByCertainty(item)),
         confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
@@ -1259,7 +1260,7 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
           {role:"system",content:"Ты независимый выпускающий редактор и проверяющий событий. Не доверяй автоматически первому анализу. Сверяй все выводы только с исходным текстом. Если данных недостаточно, снижай уверенность и запрещай публикацию. Верни строго JSON."},
           {role:"user",content:analysisPrompt(uncertain)},
           {role:"assistant",content:JSON.stringify({items:preliminary})},
-          {role:"user",content:"Проведи независимую повторную проверку каждого материала. Проверь главное событие, участников, организацию, географию, дату, действие и основную рубрику. Найди противоречия и ошибки в первом анализе. Не соглашайся с ним без проверки. Верни для каждого id полный объект по исходной схеме, включая event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence и editorial_confidence. Повышай уверенность только при прямой опоре на исходный текст. Если событие неоднозначно или фактов недостаточно, выставь should_publish=false и certainty=low. Только JSON."}
+          {role:"user",content:"Проведи независимую повторную проверку каждого материала. Проверь главное событие, участников, организацию, географию, дату, действие, source_type, claim_status и source_attribution. Установи, есть ли в исходнике первоисточник, официальное заявление или только скриншот/перепост. Найди противоречия и ошибки в первом анализе. Не соглашайся с ним без проверки. Верни для каждого id полный объект по исходной схеме, включая event_title, event_type, event_action, event_place, event_date, event_entities, event_confidence, classification_confidence, editorial_confidence, source_type, claim_status, source_attribution и is_test_content. Для атрибутированных утверждений проверь, что автор заявления назван в headline/summary. Повышай уверенность только при прямой опоре на исходный текст. Если событие неоднозначно, первоисточник не найден или фактов недостаточно, выставь should_publish=false и certainty=low. Только JSON."}
         ];
         try {
           await setQuota(reviewQuota.key,reviewQuota.used+1);
@@ -1271,11 +1272,12 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
             if(!reviewed)return original;
             const score=item=>{
               const complete=hasStructuredEventData(item);
+              const sourceComplete=hasEditorialSourceAssessment(item);
               return (
                 confidenceValue(item.event_confidence,fallbackByCertainty(item))+
                 confidenceValue(item.classification_confidence,fallbackByCertainty(item))+
                 confidenceValue(item.editorial_confidence,fallbackByCertainty(item))
-              )/3+(complete?0.25:-0.25);
+              )/3+(complete?0.25:-0.25)+(sourceComplete?0.3:-0.3);
             };
             const improved=score(reviewed)>=score(original)+0.04;
             if(improved)secondaryReview.accepted++;
@@ -1321,6 +1323,15 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     const insufficientRiaSource=post.source==="rian_ru"&&!hasSubstantiveRiaBody(post.text);
     const certainty=["high","medium","low"].includes(String(item.certainty))?String(item.certainty):"low";
     const fallbackConfidence=certainty==="high"?0.86:certainty==="medium"?0.68:0.38;
+    const sourceType=RBN_SOURCE_TYPES.has(String(item.source_type||""))?String(item.source_type):"unknown";
+    const claimStatus=RBN_CLAIM_STATUSES.has(String(item.claim_status||""))?String(item.claim_status):"unclear";
+    const sourceAttribution=String(item.source_attribution||"").replace(/\s+/g," ").trim().slice(0,180);
+    const sourceAssessmentComplete=hasEditorialSourceAssessment(item);
+    const testContent=item.is_test_content===true||isAdministrativeTestContent(String(post.source_title||"")+" "+String(post.text||""));
+    const claimAttributionMissing=claimStatus==="attributed_claim"&&
+      (!sourceAttribution||!hasAttributionMarker(editorialHeadline+" "+editorialSummary));
+    const unverifiedClaim=claimStatus==="single_source_unverified"||claimStatus==="unclear"||
+      sourceType==="unknown"||(["social_media","repost_or_screenshot"].includes(sourceType)&&!sourceAttribution);
     const rawEventEntities=normalizeEventEntities(item.event_entities||item.entities);
     const hasEventStructure=hasStructuredEventData(item);
     const eventConfidence=hasEventStructure
@@ -1328,16 +1339,17 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
       : Math.min(confidenceValue(item.event_confidence,fallbackConfidence),0.42);
     const classificationConfidence=confidenceValue(item.classification_confidence,fallbackConfidence);
     const editorialConfidence=confidenceValue(item.editorial_confidence,fallbackConfidence);
-    const lowConfidence=!hasEventStructure||eventConfidence<0.55||classificationConfidence<0.55||editorialConfidence<0.55;
-    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak||lowConfidence;
+    const lowConfidence=!hasEventStructure||!sourceAssessmentComplete||eventConfidence<0.55||classificationConfidence<0.55||editorialConfidence<0.55;
+    const editorialRejected=headlineEcho||insufficientRiaSource||languageRejected||headlineMissing||summaryWeak||
+      lowConfidence||testContent||unverifiedClaim||claimAttributionMissing;
     const status=editorialRejected||!isNews||importance<Number(config.min_importance||2)?"skipped":
       (String(item.urgency).toLowerCase()==="urgent"&&importance>=Number(config.urgent_importance||9)?"urgent_pending":"queued");
     if(headlineFallback||summaryFallback||languageFallback)log("ai_source_text_fallback_used",{postId:post.id,headlineFallback,summaryFallback,languageFallback,headlineLength:editorialHeadline.length,summaryLength:editorialSummary.length});
-    if(editorialRejected)log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,lowConfidence,eventConfidence,classificationConfidence,editorialConfidence,summaryLength:editorialSummary.length});
+    if(editorialRejected)log("editorial_quality_rejected",{postId:post.id,headlineEcho,insufficientRiaSource,languageRejected,headlineMissing,summaryWeak,lowConfidence,eventConfidence,classificationConfidence,editorialConfidence,sourceType,claimStatus,sourceAssessmentComplete,testContent,unverifiedClaim,claimAttributionMissing,summaryLength:editorialSummary.length});
     const verificationStatus=lowConfidence?"needs_review":Number(item.corroborating_sources)>1?"multi_source":"single_source";
     const eventEntities=rawEventEntities;
     const eventTitle=String(item.event_title||editorialHeadline).trim().slice(0,240);
-    const eventType=String(item.event_type||fields.topic||item.topic||"").trim().slice(0,80);
+    const eventType=String(item.event_type||item.topic||"").trim().slice(0,80);
     const eventAction=String(item.event_action||item.main_action||editorialSummary).trim().slice(0,300);
     const eventPlace=String(item.event_place||item.place||"").trim().slice(0,180);
     const eventDate=normalizeEventDate(item.event_date);
@@ -1357,18 +1369,18 @@ async function analyzeBatch(apiKey,config,provider="openrouter",modelOverride=nu
     confidenceTotal+=eventConfidence;
     const sharedValues=[
       eventKey,eventTitle,eventType,eventPlace,eventDate,eventAction,eventOutcome,JSON.stringify(eventEntities),
-      eventConfidence,classificationConfidence,editorialConfidence
+      eventConfidence,classificationConfidence,editorialConfidence,sourceType,claimStatus,sourceAttribution,testContent
     ];
     if(item.duplicate_of) {
       await query(
-        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,headline=$5,summary=$6,claims=$7,uncertainties=$8,corroborating_sources=$9,verification_status='duplicate',verification_summary='Повтор события из другого сообщения.',status='skipped',event_key=$10,event_title=$11,event_type=$12,event_place=$13,event_date=$14::date,event_action=$15,event_outcome=$16,event_entities=$17::jsonb,event_confidence=$18,classification_confidence=$19,editorial_confidence=$20 WHERE id=$1",
+        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,headline=$5,summary=$6,claims=$7,uncertainties=$8,corroborating_sources=$9,verification_status='duplicate',verification_summary='Повтор события из другого сообщения.',status='skipped',event_key=$10,event_title=$11,event_type=$12,event_place=$13,event_date=$14::date,event_action=$15,event_outcome=$16,event_entities=$17::jsonb,event_confidence=$18,classification_confidence=$19,editorial_confidence=$20,source_type=$21,claim_status=$22,source_attribution=$23,is_test_content=$24 WHERE id=$1",
         [post.id,importance,fields.topic,regions,fields.headline,fields.summary,fields.claims,fields.uncertainties,fields.count,...sharedValues]
       );
     } else {
       await query(
-        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,urgency=$5,headline=$6,summary=$7,why_it_matters=$8,certainty=$9,corroborating_sources=$10,claims=$11,uncertainties=$12,verification_status=$13,verification_summary=$14,status=$15,event_key=$16,event_title=$17,event_type=$18,event_place=$19,event_date=$20::date,event_action=$21,event_outcome=$22,event_entities=$23::jsonb,event_confidence=$24,classification_confidence=$25,editorial_confidence=$26 WHERE id=$1",
+        "UPDATE public.news_posts SET importance=$2,topic=$3,regions=$4,urgency=$5,headline=$6,summary=$7,why_it_matters=$8,certainty=$9,corroborating_sources=$10,claims=$11,uncertainties=$12,verification_status=$13,verification_summary=$14,status=$15,event_key=$16,event_title=$17,event_type=$18,event_place=$19,event_date=$20::date,event_action=$21,event_outcome=$22,event_entities=$23::jsonb,event_confidence=$24,classification_confidence=$25,editorial_confidence=$26,source_type=$27,claim_status=$28,source_attribution=$29,is_test_content=$30 WHERE id=$1",
         [post.id,importance,fields.topic,regions,status==="urgent_pending"?"urgent":"normal",fields.headline,fields.summary,fields.why,certainty,fields.count,fields.claims,fields.uncertainties,verificationStatus,
-          lowConfidence?"Уверенность модели ниже порога автоматической публикации; материал сохранён для дополнительной проверки.":
+          testContent?"Обнаружен тестовый, черновой или демонстрационный материал; не публикуется.":unverifiedClaim||claimAttributionMissing?"Происхождение или подтверждение утверждения не установлено; материал требует проверки первичного источника и атрибуции.":lowConfidence?"Уверенность модели ниже порога автоматической публикации; материал сохранён для дополнительной проверки.":
           fields.count>1?"Совпадения найдены в нескольких отслеживаемых каналах; независимость первоисточников автоматически не гарантируется.":"Один отслеживаемый источник; независимая внешняя проверка не выполнена.",status,...sharedValues]
       );
     }
