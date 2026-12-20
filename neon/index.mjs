@@ -2207,8 +2207,7 @@ function topicImageFallbackSpec(post={}) {
   const primaryText=[post.headline,post.event_title,post.event_type,post.event_action].filter(Boolean).join(" ").toLowerCase().replace(/ё/g,"е");
   const secondaryText=[post.summary,post.text].filter(Boolean).join(" ").toLowerCase().replace(/ё/g,"е");
   const placeText=[post.event_place,post.regions,normalizeEventEntities(post.event_entities).locations.join(" ")].filter(Boolean).join(" ");
-  const placeTokens=commonsSemanticTokens(placeText).filter(token=>/^(russia|ukraine|china|israel|iran|france|germany|estonia|japan|turkey|italy|spain|united|states|canada|brazil|australia|moscow|paris|berlin|london|rome|milan|tokyo|beijing|istanbul|dubai|cuba|burkina|faso|poland|serbia|czech|republic|netherlands|belgium|sweden|norway|finland|latvia|lithuania|portugal|mexico|argentina|chile|colombia|nigeria|kenya|ethiopia|pakistan|bangladesh|vietnam|thailand|indonesia|malaysia|philippines)$/.test(token));
-  const place=placeTokens.slice(0,2).join(" ")||"";
+  const place=[...imageGeoCountrySet(placeText)].slice(0,2).join(" ")||"";
   const rules=[
     [/свин|свини|мяс|животновод|скотовод|ферм.*живот|pig|pork|livestock|meat|poultry|beef/,{terms:["livestock","pig farming","pork production","meat processing"],queries:["pig farming livestock production "+place,"pork meat production processing "+place,"livestock farms animal husbandry "+place]}],
     [/грузовик|тягач|фур|дальнобой|truck|lorry|heavy vehicle|commercial vehicle/,{terms:["truck","trucks","freight transport","commercial vehicles"],queries:["commercial trucks "+place,"freight trucks logistics transport "+place,"heavy goods vehicles road freight"]}],
