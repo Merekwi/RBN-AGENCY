@@ -2123,14 +2123,17 @@ function buildExpandedImageQueries(post,limit=8) {
   const entities=normalizeEventEntities(post.event_entities);
   const entityText=[...entities.people,...entities.organizations,...entities.locations,...entities.objects].join(" ");
   const eventText=[post.event_title,post.event_action,post.event_place,entityText].filter(Boolean).join(" ");
-  const sourceText=headline+" "+eventText+" "+String(post.summary||post.text||"")+" "+topicText;
-  const semantic=commonsSemanticTokens(sourceText);
-  const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","missile","rocket","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration","holiday","holidays","calendar"]);
+  const secondaryText=String(post.summary||post.text||"");
+  const sourceText=headline+" "+eventText+" "+secondaryText+" "+topicText;
+  const primarySemanticText=headline+" "+eventText;
+  const primarySemantic=commonsSemanticTokens(primarySemanticText);
+  const semantic=primarySemantic.length?primarySemantic:commonsSemanticTokens(secondaryText);
+  const eventTerms=new Set(["ice","fire","wildfire","firefighters","traffic","accident","train","railway","airplane","airport","metro","ship","ferry","drone","missile","rocket","military","protest","election","ballot","parliament","government","president","minister","summit","diplomacy","sanctions","court","crime","cybersecurity","artificial","football","soccer","hockey","basketball","tennis","earthquake","flood","storm","hurricane","meteor","shower","astronomy","stars","telescope","medical","ambulance","paramedic","doctor","hospital","fraud","scam","construction","school","university","economy","bank","energy","oil","gas","nuclear","actor","singer","concert","film","migration","holiday","holidays","calendar"]);
   const placeTerms=new Set(["moscow","saint","petersburg","bryansk","zaporizhzhia","paris","berlin","france","germany","ukraine","russia","estonia","china","beijing","turkey","istanbul","israel","iran","united","states","japan","tokyo","italy","rome","milan","spain","madrid","barcelona","kingdom","london","india","delhi","egypt","cairo","saudi","arabia","riyadh","emirates","dubai","canada","toronto","ottawa","brazil","australia","sydney"]);
   const events=[...new Set(semantic.filter(token=>eventTerms.has(token)))],places=[...new Set(semantic.filter(token=>placeTerms.has(token)))];
   const concepts=semantic.filter(token=>!eventTerms.has(token)&&!placeTerms.has(token)),person=primaryNamedImageSubject(post);
   const capitalized=[...new Set((headline.match(/[А-ЯЁ][а-яё-]{2,}/g)||[]).map(x=>transliterateImageText(x)))].filter(x=>x.length>2).slice(1,4);
-  const latinNames=[...new Set((sourceText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[]).map(x=>x.toLowerCase()))].filter(x=>!COMMONS_STOPWORDS.has(x)).slice(0,4);
+  const latinNames=[...new Set((primarySemanticText.match(/[A-Za-z][A-Za-z0-9-]{2,}/g)||[]).map(x=>x.toLowerCase()))].filter(x=>!COMMONS_STOPWORDS.has(x)).slice(0,4);
   const transliteratedHeadline=transliterateImageText(headline).split(" ").filter(x=>x.length>3&&!COMMONS_STOPWORDS.has(x)).slice(0,5).join(" ");
   const queries=[],add=parts=>{const value=(Array.isArray(parts)?parts:[parts]).filter(Boolean).join(" ").replace(/\s+/g," ").trim();if(value&&value.length>=4&&!queries.includes(value))queries.push(value);};
   for(const q of normalizeImageSearchQueries(post.image_search_queries))add(q);
@@ -2212,6 +2215,7 @@ function topicImageFallbackSpec(post={}) {
     [/свин|свини|мяс|животновод|скотовод|ферм.*живот|pig|pork|livestock|meat|poultry|beef/,{terms:["livestock","pig farming","pork production","meat processing"],queries:["pig farming livestock production "+place,"pork meat production processing "+place,"livestock farms animal husbandry "+place]}],
     [/грузовик|тягач|фур|дальнобой|truck|lorry|heavy vehicle|commercial vehicle/,{terms:["truck","trucks","freight transport","commercial vehicles"],queries:["commercial trucks "+place,"freight trucks logistics transport "+place,"heavy goods vehicles road freight"]}],
     [/импорт|экспорт|торгов|поставк|логист|фрахт|перевозк|тамож|trade|cargo|freight|import|export|logistics/,{terms:["international trade","cargo","shipping","customs","containers"],queries:["international trade cargo containers "+place,"cargo port shipping logistics "+place,"customs freight import export"]}],
+    [/метеор|звездопад|астроном|meteor|shooting star|meteor shower|astronomy/,{terms:["meteor","meteor shower","astronomy","stars","night sky"],queries:["meteor shower night sky photography","shooting stars astronomy photography","astronomy observatory telescope night sky"]}],
     [/праздн|нерабоч|выходн|каникул|новогод|holiday|new year|public day off/,{terms:["holiday","holidays","calendar","celebration","new year"],queries:["public holidays "+place,"New Year holidays calendar "+place,"public holiday calendar "+place]}],
     [/погод|снег|мороз|жар|температур|шторм|weather|storm|snow|heatwave/,{terms:["weather","forecast","snow","storm","temperature"],queries:["weather conditions "+place,"seasonal weather "+place,"weather forecast photography "+place]}],
     [/транспорт|авиац|аэропорт|самолет|самолёт|поезд|железнодорож|автобус|метро|дорожн|traffic|railway|airport|aircraft/,{terms:["transport","railway","airport","aircraft","traffic"],queries:["public transport "+place,"transport infrastructure "+place,"railway aviation transport photography"]}],
