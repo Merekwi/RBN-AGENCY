@@ -1420,24 +1420,39 @@ async function sendTelegramVideoGroup(botToken,chatId,videoUrls,caption,articleU
   if(!urls.length)throw new Error("No valid source videos found");
   const messages=[];
   let batch=[],batchBytes=0,firstBatch=true;
+  let skipped=0,albumGroups=0;
   const sendBatch=async()=>{
     if(!batch.length)return;
     const batchCaption=firstBatch?caption:"";
     let sent;
     if(batch.length===1)sent=[await sendTelegramVideoBytes(botToken,chatId,batch[0].bytes,batchCaption)];
-    else sent=await sendTelegramVideoMediaGroup(botToken,chatId,batch,batchCaption);
+    else {
+      try {sent=await sendTelegramVideoMediaGroup(botToken,chatId,batch,batchCaption);albumGroups++;}
+      catch(albumError) {
+        if(/network error|after 3 attempts/i.test(String(albumError.message||albumError)))throw albumError;
+        log("telegram_video_album_fallback_to_single",{count:batch.length,error:String(albumError.message||albumError).slice(0,160)});
+        sent=[];
+        for(let index=0;index<batch.length;index++) {
+          try {sent.push(await sendTelegramVideoBytes(botToken,chatId,batch[index].bytes,index===0?batchCaption:""));}
+          catch(singleError){skipped++;log("telegram_video_single_fallback_failed",{index:batch[index].index,error:String(singleError.message||singleError).slice(0,150)});}
+        }
+      }
+    }
     messages.push(...sent);
     firstBatch=false;batch=[];batchBytes=0;
   };
   for(let index=0;index<urls.length;index++) {
-    const bytes=await downloadArticleVideoBytes(urls[index],articleUrl);
+    let bytes;
+    try {bytes=await downloadArticleVideoBytes(urls[index],articleUrl);}
+    catch(error){skipped++;log("source_video_skipped",{index,error:String(error.message||error).slice(0,160)});continue;}
     if(batch.length&&batchBytes+bytes.byteLength>150*1024*1024)await sendBatch();
     batch.push({bytes,index});
     batchBytes+=bytes.byteLength;
     if(batch.length===10)await sendBatch();
   }
   await sendBatch();
-  log("source_videos_published",{videoCount:messages.length,albumGroups:Math.ceil(messages.length/10)});
+  if(!messages.length)throw new Error("No source videos could be downloaded and published");
+  log("source_videos_published",{requested:urls.length,videoCount:messages.length,skipped,albumGroups});
   return messages;
 }
 async function sendTelegramVideoBytes(botToken,chatId,bytes,caption) {
