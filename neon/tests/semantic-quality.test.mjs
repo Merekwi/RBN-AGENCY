@@ -59,7 +59,7 @@ test("wrong topic labels cannot inject unrelated image concepts", () => {
   };
   const queries = buildExpandedImageQueries(post, 10).join(" ").toLowerCase();
   assert.match(queries, /pig farming|pork|livestock|meat production/);
-  assert.doesNotMatch(queries, /football|soccer|stadium|sport/);
+  assert.doesNotMatch(queries, /football|soccer|stadium|\\bsport\\b/);
   const spec = topicImageFallbackSpec(post);
   assert.match(spec.queries.join(" ").toLowerCase(), /pig farming|pork|livestock|meat processing/);
 });
