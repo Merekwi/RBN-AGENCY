@@ -189,6 +189,7 @@ function normalizeVideoUrlList(values,legacy=null,articleUrl="https://t.me") {
   if(legacy)candidates.push(legacy);
   const out=[];
   for(const candidate of candidates) {
+    if(!candidate)continue;
     const safe=safeArticleVideoUrl(candidate,articleUrl,"video/mp4");
     if(safe&&!out.includes(safe)&&out.length<20)out.push(safe);
   }
@@ -370,7 +371,7 @@ function parseArticlePage(html,articleUrl) {
     image=isTelegraphPageUrl(articleUrl)?safeTelegraphImageUrl(candidate,articleUrl):safeArticleImageUrl(candidate,articleUrl);
     if(image)break;
   }
-  const videoCandidates=[meta["og:video:secure_url"],meta["og:video"],meta["og:video:url"],meta["twitter:player:stream"],...jsonVideos];
+  const videoCandidates=[meta["og:video:secure_url"],meta["og:video"],meta["og:video:url"],meta["twitter:player:stream"],...jsonVideos].filter(Boolean);
   for(const match of source.matchAll(/<(?:video|source|a)\b[^>]*>/gi)) {
     const tag=match[0],tagName=(tag.match(/^<\s*([a-z0-9]+)/i)||[])[1]?.toLowerCase()||"",type=htmlAttribute(tag,"type");
     const declared=type||((tagName==="video"||tagName==="source")?"video/mp4":"");
@@ -384,8 +385,9 @@ function parseArticlePage(html,articleUrl) {
   const videos=[];
   for(const candidate of videoCandidates) {
     const url=typeof candidate==="string"?candidate:candidate?.url;
+    if(!url)continue;
     const type=typeof candidate==="string"?(meta["og:video:type"]||""):candidate?.type;
-    const safe=safeArticleVideoUrl(url,articleUrl,type||"video/mp4");
+    const safe=safeArticleVideoUrl(url,articleUrl,type||"");
     if(safe&&!videos.includes(safe)&&videos.length<20)videos.push(safe);
   }
   return {body:body.slice(0,6500),image,video:videos[0]||null,videos};
@@ -493,7 +495,7 @@ function extractRssVideos(item,articleUrl) {
   const videos=[];
   for(const match of String(item||"").matchAll(/<(?:enclosure|media:content|media:group)\b[^>]*>/gi)) {
     const tag=match[0],raw=htmlAttribute(tag,"url"),type=htmlAttribute(tag,"type"),medium=htmlAttribute(tag,"medium");
-    if(!/video/i.test(type+" "+medium)&&! /\.(?:mp4|m4v)(?:\?|$)/i.test(raw))continue;
+    if(!raw||(!/video/i.test(type+" "+medium)&&! /\.(?:mp4|m4v)(?:\?|$)/i.test(raw)))continue;
     const safe=safeArticleVideoUrl(raw,articleUrl,type||"video/mp4");
     if(safe&&!videos.includes(safe))videos.push(safe);
   }
