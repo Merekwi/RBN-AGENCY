@@ -10,6 +10,7 @@ import {
   isNonRussianEditorialItem,
   imageCandidateScore,
   imageFallbackCandidateScore,
+  imageHasGeographicConflict,
   appendPhotoCredit
 } from "../index.mjs";
 
@@ -104,6 +105,20 @@ test("short English event type labels are rejected", () => {
     event_action: "Удвоение объёма поставок",
     event_place: "Россия"
   }), true);
+});
+
+test("photo selection rejects a different country even when topical words match", () => {
+  const cubaStory = {
+    headline: "Президент Кубы предупредил о последствиях возможной атаки",
+    summary: "Глава Кубы заявил о готовности ответить на возможную атаку.",
+    event_place: "Остров Кубы",
+    regions: ["Куба"],
+    event_entities: { people: [], organizations: [], locations: ["Куба"], objects: [] }
+  };
+  const foreignPollingImage = "Polling station, Ouagadougou, 29 Nov 2015.jpg";
+  const cubaImage = "Government building in Havana, Cuba";
+  assert.equal(imageHasGeographicConflict(cubaStory, foreignPollingImage), true);
+  assert.equal(imageHasGeographicConflict(cubaStory, cubaImage), false);
 });
 
 test("image credit is one compact linked line with only provider and license code", () => {
