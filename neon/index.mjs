@@ -1834,6 +1834,29 @@ function imageSearchTokens(value,limit=16) {
   }
   return result;
 }
+function eventImageSubjectAnchors(post) {
+  const entities=normalizeEventEntities(post?.event_entities);
+  const values=[...entities.people,...entities.organizations,...entities.objects];
+  if(!values.length) {
+    const headline=String(post?.headline||"");
+    const latinNames=headline.match(/\b[A-Z][A-Za-z0-9-]{2,}(?:\s+[A-Z][A-Za-z0-9-]{2,}){0,3}\b/g)||[];
+    values.push(...latinNames.slice(0,4));
+  }
+  const generic=new Set([
+    "aircraft","airplane","plane","vehicle","ship","vessel","train","building","object","system","machine",
+    "military","aviation","airborne","warning","control","air","force","forces","army","navy",
+    "самолет","самолёт","авиация","техника","военный","военная","военное","система","объект","машина",
+    "транспорт","государство","страна","город","область","регион","граница","район","служба","ведомство"
+  ]);
+  const anchors=[];
+  for(const value of values) {
+    for(const token of imageSearchTokens(value,12)) {
+      if(token.length>=4&&!generic.has(token)&&!COMMONS_STOPWORDS.has(token)&&!anchors.includes(token))anchors.push(token);
+    }
+  }
+  return anchors.slice(0,12);
+}
+
 function commonsField(metadata,key) {
   const value=metadata?.[key]?.value??metadata?.[key]??"";
   return stripHtml(String(value).replace(/<br\s*\/?>/gi," ")).replace(/\s+/g," ").trim().slice(0,700);
@@ -2007,71 +2030,59 @@ function imageCandidateScore(post,page,metadata) {
   const core=[...new Set([...headlineTokens,...eventTokens,...contextTokens,...topicTokens])].slice(0,36);
   if(core.length<2)return null;
   const description=commonsField(metadata,"ImageDescription");
-  const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
   const title=String(page.title||"").replace(/^File:/i,"");
-  const metaText=title+" "+description+" "+categories;
-  const candidateTokens=new Set([...imageSearchTokens(metaText,160),...commonsSemanticTokens(metaText)]);
+  const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
+  const subjectText=title+" "+description;
+  const subjectTokens=new Set([...imageSearchTokens(subjectText,180),...commonsSemanticTokens(subjectText)]);
+  const metaText=subjectText+" "+categories;
+  const candidateTokens=new Set([...imageSearchTokens(metaText,180),...commonsSemanticTokens(metaText)]);
   const matched=core.filter(token=>candidateTokens.has(token));
-  const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
-  const eventMatched=eventTokens.filter(token=>candidateTokens.has(token));
-  const person=primaryNamedImageSubject(post);
-  if(person&&!imageMetadataNamesPerson(metaText,person))return null;
+  const headlineMatched=headlineTokens.filter(token=>subjectTokens.has(token));
+  const eventMatched=eventTokens.filter(token=>subjectTokens.has(token));
+  const anchors=eventImageSubjectAnchors(post);
+  const subjectMatched=anchors.filter(token=>subjectTokens.has(token));
+  const requiredSubjectMatches=anchors.length>=2?2:anchors.length?1:0;
+  if(requiredSubjectMatches&&subjectMatched.length<requiredSubjectMatches)return null;
   if(matched.length<2)return null;
+  if(headlineTokens.length>=3&&!anchors.length&&headlineMatched.length<2&&eventMatched.length<2)return null;
   if(headlineTokens.length>=2&&headlineMatched.length===0&&eventMatched.length===0)return null;
   const denominator=Math.max(2,Math.min(core.length,10));
   const coverage=matched.length/denominator;
   if(coverage<0.2)return null;
   const headlineCoverage=headlineMatched.length/Math.max(1,headlineTokens.length);
   const eventCoverage=eventMatched.length/Math.max(1,eventTokens.length);
-  const personBonus=person?12:0;
   const score=matched.length*2.7+headlineMatched.length*5+eventMatched.length*4+
-    Math.round(coverage*16)+Math.round(headlineCoverage*8)+Math.round(eventCoverage*8)+personBonus;
-  return {score,title,description,headlineMatched:eventMatched.length+headlineMatched.length,matchedTerms:matched.slice(0,12)};
-}
-function topicImageFallbackSpec(post) {
-  const topic=normalizeNewsTopic(post.topic,post.headline||"",post.summary||"");
-  const specs={
-    "Политика":{queries:["parliament building","government meeting"],terms:["parliament","government building","national assembly","senate","government meeting","cabinet"]},
-    "Экономика и бизнес":{queries:["stock exchange trading floor","business district"],terms:["stock exchange","financial district","business district","trading floor","commercial building","company headquarters"]},
-    "Спорт":{queries:["sports stadium","sports arena"],terms:["sports stadium","football stadium","sports arena","athletics stadium","basketball arena","sports venue"]},
-    "Культура":{queries:["concert hall","museum exhibition"],terms:["concert hall","theatre","theater","museum","performing arts","art gallery","exhibition"]},
-    "Наука и технологии":{queries:["research laboratory","technology data center"],terms:["laboratory","research laboratory","data center","computer server","technology","science lab"]},
-    "Транспорт":{queries:["public transport","railway station"],terms:["public transport","railway station","metro train","train station","subway","bus station","airport terminal"]},
-    "Погода":{queries:["weather storm","winter snowfall"],terms:["storm","weather","flood","rainfall","snowfall","hurricane","weather station"]},
-    "Образование":{queries:["university campus","school classroom"],terms:["university campus","school classroom","lecture hall","education building","university building"]},
-    "Здоровье":{queries:["hospital exterior","medical clinic"],terms:["hospital","medical clinic","healthcare","medical center","hospital building"]},
-    "Право и суды":{queries:["courthouse","courtroom"],terms:["courthouse","courtroom","law court","court building","justice building"]},
-    "Происшествия":{queries:["emergency services rescue","fire rescue"],terms:["emergency services","rescue service","firefighter","ambulance","emergency response","rescue vehicle"]},
-    "Общество":{queries:["city street","public square"],terms:["public square","city street","urban community","pedestrian street","urban street"]}
-  };
-  return specs[topic]||{queries:[],terms:[]};
+    subjectMatched.length*9+Math.round(coverage*16)+Math.round(headlineCoverage*8)+Math.round(eventCoverage*8);
+  return {score,title,description,headlineMatched:eventMatched.length+headlineMatched.length,matchedTerms:matched.slice(0,12),matchedSubjects:subjectMatched,topicalFallback:false};
 }
 
 function imageFallbackCandidateScore(post,page,metadata) {
+  // A generic topical illustration is forbidden when the story has a specific named subject.
+  if(eventImageSubjectAnchors(post).length)return null;
   const spec=topicImageFallbackSpec(post);
   if(!spec.terms.length)return null;
   const title=String(page.title||"").replace(/^File:/i,"");
   const description=commonsField(metadata,"ImageDescription");
   const categories=(page.categories||[]).map(item=>String(item.title||"").replace(/^Category:/i,"")).join(" ");
-  const metaText=(title+" "+description+" "+categories).toLowerCase().replace(/[_-]+/g," ");
+  const subjectText=(title+" "+description).toLowerCase().replace(/[_-]+/g," ");
+  const metaText=subjectText+" "+categories.toLowerCase().replace(/[_-]+/g," ");
   if(/\b(?:logo|icon|flag|map|diagram|chart|screenshot|poster|drawing|painting|watermark|watermarked|vector|cover|banner|coat of arms|symbol)\b|карта|логотип|водяной знак|скриншот|плакат|рисунок|герб|флаг/i.test(metaText))return null;
-  const entities=normalizeEventEntities(post.event_entities);
-  const story=[post.headline,post.event_title,post.event_action,post.event_place,post.summary,post.text,
-    ...entities.people,...entities.organizations,...entities.locations,...entities.objects].filter(Boolean).join(" ");
+  const story=[post.headline,post.event_title,post.event_action,post.event_place,post.summary,post.text].filter(Boolean).join(" ");
   const storyTokens=new Set([...imageSearchTokens(story,30),...commonsSemanticTokens(story)]);
-  const candidateTokens=new Set([...imageSearchTokens(metaText,140),...commonsSemanticTokens(metaText)]);
+  const subjectTokens=new Set([...imageSearchTokens(subjectText,140),...commonsSemanticTokens(subjectText)]);
+  const storyMatches=[...storyTokens].filter(token=>subjectTokens.has(token));
+  const headlineTokens=imageSearchTokens(post.headline||"",14);
+  const headlineMatches=headlineTokens.filter(token=>subjectTokens.has(token));
   const categoryMatches=spec.terms.filter(term=>metaText.includes(term));
-  const storyMatches=[...storyTokens].filter(token=>candidateTokens.has(token));
-  if(categoryMatches.length<2&&storyMatches.length<2)return null;
-  if(storyTokens.size>=4&&storyMatches.length<1)return null;
-  const person=primaryNamedImageSubject(post);
-  if(person&&!imageMetadataNamesPerson(metaText,person))return null;
-  return {score:12+categoryMatches.length*4+storyMatches.length*4,title,description,topicalFallback:true,matchedTerms:storyMatches.slice(0,12)};
+  if(storyMatches.length<3)return null;
+  if(headlineTokens.length>=3&&headlineMatches.length<2)return null;
+  return {score:12+categoryMatches.length*2+storyMatches.length*5,title,description,topicalFallback:true,matchedTerms:storyMatches.slice(0,12)};
 }
 
 async function findWikimediaNewsPhoto(post) {
   const fallbackSpec=topicImageFallbackSpec(post);
-  const queries=[...new Set([...buildExpandedImageQueries(post,6),...fallbackSpec.queries])].slice(0,8);
+  const specificSubject=eventImageSubjectAnchors(post).length>0;
+  const queries=[...new Set([...buildExpandedImageQueries(post,6),...(specificSubject?[]:fallbackSpec.queries)])].slice(0,8);
   if(!queries.length)return null;
   const uniquePages=new Map();
   try {
@@ -2144,7 +2155,8 @@ async function findOpenverseNewsPhoto(post) {
     }
   } catch {}
   const fallbackSpec=topicImageFallbackSpec(post);
-  const queries=[...new Set([...buildExpandedImageQueries(post,5),...fallbackSpec.queries.slice(0,2)])].slice(0,6);
+  const specificSubject=eventImageSubjectAnchors(post).length>0;
+  const queries=[...new Set([...buildExpandedImageQueries(post,5),...(specificSubject?[]:fallbackSpec.queries.slice(0,2))])].slice(0,6);
   if(!queries.length)return null;
   const byId=new Map();
   try {
@@ -2308,7 +2320,15 @@ async function publishNewsCard(botToken,targetChannel,post,urgent=false,cloudfla
       if(generated?.bytes) {
         const mime=detectPhotoMime(generated.bytes,"image/png")||"image/png";
         const filename=mime==="image/jpeg"?"rbn-ai-illustration.jpg":"rbn-ai-illustration.png";
-        const generatedMessage=await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,mediaCaption,mime,filename);
+        const generatedCaption=mediaCaption+"\n\n🎨 <i>Иллюстрация создана ИИ</i>";
+        if(generatedCaption.length>1024) {
+          const textMessage=await sendTelegram(botToken,targetChannel,fullText);
+          await safeSaveTelegramReceipt(post.id,textMessage,"text_only_ai_caption_limit");
+          await safeSetArticleMediaMetadata(post.id,{kind:"text_only"});
+          log("ai_illustration_skipped_caption_limit",{postId:Number(post.id),captionLength:generatedCaption.length});
+          return true;
+        }
+        const generatedMessage=await sendTelegramPhotoBytes(botToken,targetChannel,generated.bytes,generatedCaption,mime,filename);
         await safeSaveTelegramReceipt(post.id,generatedMessage,"ai_illustration");
         await safeSetArticleMediaMetadata(post.id,{source:"Cloudflare AI",kind:"illustration",relevance:0.6});
         log("cloudflare_news_image_published_as_single_article",{source:post.source,postId:Number(post.id),bytes:generated.bytes.byteLength,quota:generated.quota,captionLength:mediaCaption.length,kind:"illustration_not_documentary_photo"});
@@ -3334,5 +3354,5 @@ async function handle(request) {
   }
   return json({error:"Not found"},404);
 }
-export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
+export { normalizeNewsTopic, confidenceValue, normalizeEventEntities, normalizeEventDate, hasStructuredEventData, hasEditorialSourceAssessment, isAdministrativeTestContent, containsCjkContamination, isNonRussianEditorialItem, eventImageSubjectAnchors, imageCandidateScore, imageFallbackCandidateScore, buildEventFingerprint, adaptivePublicationGapSeconds, kyruneModelOrder, kyruneQuotaBucket, formatSingleMediaArticleCaption };
 export default {fetch:handle};
