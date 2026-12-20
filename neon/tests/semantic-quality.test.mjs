@@ -5,6 +5,8 @@ import {
   normalizeAiResult,
   parseRssFeed,
   rssSourceDescriptor,
+  completeEventStructure,
+  hasStructuredEventData,
   normalizeImageSearchQueries,
   topicImageFallbackSpec,
   buildExpandedImageQueries,
@@ -17,6 +19,28 @@ import {
   imageGeoCountrySet,
   appendPhotoCredit
 } from "../index.mjs";
+
+test("editorial headline and summary complete omitted event fields before confidence validation", () => {
+  const result = completeEventStructure({
+    topic: "Политика",
+    event_entities: {
+      people: ["Валерий Залужный"],
+      organizations: ["Посольство Украины"],
+      locations: [],
+      objects: []
+    }
+  },
+  "Залужный покинул пост посла Украины в Великобритании",
+  "Валерий Залужный ушёл с должности посла Украины в Великобритании после назначения на этот пост.",
+  "Великобритания");
+  assert.equal(result.recovered, true);
+  assert.equal(result.recoveredLocations, true);
+  assert.equal(result.item.event_title, "Залужный покинул пост посла Украины в Великобритании");
+  assert.equal(result.item.event_type, "Политика");
+  assert.match(result.item.event_action, /ушёл с должности/);
+  assert.deepEqual(result.item.event_entities.locations, ["Великобритания"]);
+  assert.equal(hasStructuredEventData(result.item), true);
+});
 
 test("incomplete AI batches preserve identified articles and report missing IDs", () => {
   const posts = [{id: 101, text: "one"}, {id: 102, text: "two"}, {id: 103, text: "three"}];
