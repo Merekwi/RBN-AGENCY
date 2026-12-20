@@ -1522,9 +1522,9 @@ function commonsSemanticTokens(value) {
     [/наводнен|ливен|ураган|шторм|тайфун|смерч|землетряс|цунами|лавин|снежн.*бур/,"flood storm hurricane earthquake tsunami avalanche"],
     [/пожар|возгоран|горел|дым|лесн.*пожар/,"fire wildfire smoke building firefighters"],
     [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/,"missile rocket drone unmanned air defense aircraft"],
-    [/дтп|авари|столкнов|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)|поезд|железнодорож|самолет|авиац|метро|аэропорт|паром|корабл|судно/,"traffic accident railway train airplane airport metro ship ferry"],
+    [/дтп|авари|дорожн|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)|(?:столкнов|сбил).{0,30}(?:автомобил|машин|грузовик|автобус|поезд|мотоцикл)|(?:автомобил|машин|грузовик|автобус|поезд|мотоцикл).{0,30}столкнов|поезд|железнодорож|самолет|авиац|метро|аэропорт|паром|корабл|судно/,"traffic accident railway train airplane airport metro ship ferry"],
     [/взрыв|обстрел|удар|ракет|атак|бомбард|войн|военн|фронт|боев/,"military conflict missile strike army"],
-    [/протест|митинг|демонстрац|забастов/,"protest demonstration crowd strike"],
+    [/протест|митинг|демонстрац|забастов|столкнов.{0,35}(?:сторонник|силовик|участник|митинг|демонстр)|сторонник.{0,35}силовик|силовик.{0,35}сторонник|схватк|стычк/,"protest demonstration clash riot police crowd security forces"],
     [/выбор|голосован|избирател/,"election ballot voting campaign"],
     [/саммит|переговор|дипломат|встреч.*лидер|внешн.*политик/,"summit diplomacy leaders meeting foreign policy"],
     [/санкц|пошлин|тариф|торгов.*огранич/,"economic sanctions trade tariffs"],
@@ -1658,15 +1658,15 @@ function imageCandidateScore(post,page,metadata) {
   const headlineMatched=headlineTokens.filter(token=>candidateTokens.has(token));
   const person=primaryNamedImageSubject(post);
   if(person&&!imageMetadataNamesPerson(metaText,person)) return null;
-  const headlineContext=String(post.headline||"")+" "+String(post.topic||"");
+  const headlineContext=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.topic||"");
   const sensitive=/войн|военн|арм|удар|обстрел|взрыв|теракт|погиб|ранен|катастроф|пожар|авари|протест|суд|обвин|криминал|выбор|президент|министр|парламент|конфликт|attack|war|killed|injur|disaster|fire|crash|protest|election|president|minister|parliament/i.test(headlineContext);
   const eventSpecific=[
     [/пво|противовоздуш|ракет|дрон|бпла|беспилот|квадрокоптер/i,["missile","rocket","drone","uav","air defense"]],
     [/пожар|возгоран|горел|лесн.*пожар/i,["fire","wildfire","firefighter","smoke"]],
     [/наводнен|затоплен|паводок/i,["flood","flooding"]],
     [/землетряс|сейсмич/i,["earthquake","seismic","quake"]],
-    [/дтп|авари|столкнов|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)/i,["accident","crash","collision","traffic"]],
-    [/протест|митинг|демонстрац|забастов/i,["protest","demonstration","rally"]],
+    [/дтп|дорожн|авари|наезд|сбил.{0,24}(?:пешеход|человек|велосипедист)|(?:столкнов).{0,40}(?:автомобил|машин|грузовик|автобус|поезд|мотоцикл)/i,["accident","crash","collision","traffic"]],
+    [/протест|митинг|демонстрац|забастов|столкнов.{0,40}(?:сторонник|силовик|участник)|сторонник.{0,40}силовик|силовик.{0,40}сторонник|схватк|стычк/i,["protest","demonstration","rally","riot","police","crowd","clash"]],
     [/взрыв|взорвал/i,["explosion","explosive","blast"]],
     [/кибератак|хакер|взлом|уязвимост/i,["cyberattack","hacking","cybersecurity"]],
     [/танкер|корабл|судно|судов|паром/i,["ship","tanker","vessel","ferry","boat"]]
@@ -1687,6 +1687,10 @@ function imageCandidateScore(post,page,metadata) {
 }
 function topicImageFallbackSpec(post) {
   const topic=normalizeNewsTopic(post.topic,post.headline||"",post.summary||"");
+  const story=String(post.headline||"")+" "+String(post.summary||"")+" "+String(post.text||"");
+  if(topic==="Политика"&&/протест|митинг|демонстрац|столкнов|схватк|стычк|силовик|сторонник/i.test(story)) {
+    return {queries:["protest demonstration","police crowd"],terms:["protest","demonstration","riot","crowd","police","security forces","clash"]};
+  }
   const specs={
     "Политика":{queries:["parliament","government building"],terms:["parliament","government building","national assembly","senate building","legislative building"]},
     "Экономика и бизнес":{queries:["stock exchange","financial district"],terms:["financial district","stock exchange","business district","commercial building","office building","business office"]},
